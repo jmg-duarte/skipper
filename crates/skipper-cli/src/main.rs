@@ -61,8 +61,17 @@ async fn cmd_index(workspace: PathBuf) -> Result<()> {
         .canonicalize()
         .context("workspace path does not exist")?;
 
-    if !workspace.join("Cargo.toml").exists() {
-        anyhow::bail!("no Cargo.toml found in {}", workspace.display());
+    let indexers = skipper_indexers::registry();
+    let indexer = indexers
+        .first()
+        .context("no indexers compiled in; rebuild with at least one indexer feature enabled")?;
+
+    if !indexer.detect(&workspace) {
+        anyhow::bail!(
+            "indexer {:?} does not recognize workspace at {}",
+            indexer.name(),
+            workspace.display()
+        );
     }
 
     let skipper_dir = workspace.join(".skipper");
@@ -72,8 +81,8 @@ async fn cmd_index(workspace: PathBuf) -> Result<()> {
     let store = skipper_store::Store::open(&db_path)?;
     store.clear()?;
 
-    let scip_path = skipper_indexers::run_rust_analyzer(&workspace, &skipper_dir).await?;
-    skipper_scip::ingest(&scip_path, &store, skipper_indexers::INDEXER_NAME)?;
+    let scip_path = indexer.index(&workspace, &skipper_dir).await?;
+    skipper_scip::ingest(&scip_path, &store, indexer.as_ref())?;
 
     let nodes = store.node_count()?;
     let edges = store.edge_count()?;

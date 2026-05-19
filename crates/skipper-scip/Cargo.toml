@@ -6,8 +6,14 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+skipper-core.workspace = true
 skipper-store.workspace = true
 anyhow.workspace = true
 scip.workspace = true
 protobuf = "3"
 tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt", "fs"] }

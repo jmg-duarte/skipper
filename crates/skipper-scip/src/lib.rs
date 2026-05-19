@@ -4,6 +4,7 @@ use std::path::Path;
 use anyhow::Result;
 use protobuf::Message;
 use scip::types::{Index, SymbolInformation};
+use skipper_core::Indexer;
 use skipper_store::{Edge, Node, Store};
 use tracing::debug;
 
@@ -15,7 +16,7 @@ const KIND_REFERENCE: i32 = 4;
 const ROLE_DEFINITION: i32 = 1;
 const ROLE_IMPORT: i32 = 2;
 
-pub fn ingest(scip_path: &Path, store: &Store, indexer: &str) -> Result<()> {
+pub fn ingest(scip_path: &Path, store: &Store, indexer: &dyn Indexer) -> Result<()> {
     let bytes = std::fs::read(scip_path)?;
     let index = Index::parse_from_bytes(&bytes)?;
     debug!(
@@ -25,7 +26,7 @@ pub fn ingest(scip_path: &Path, store: &Store, indexer: &str) -> Result<()> {
     );
 
     store.execute_batch("BEGIN")?;
-    let result = ingest_index(&index, store, indexer);
+    let result = ingest_index(&index, store, indexer.name());
     if result.is_err() {
         let _ = store.execute_batch("ROLLBACK");
     } else {

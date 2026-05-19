@@ -1,1 +1,3 @@
-// Shared types + Indexer trait. Trait lands in Phase 3.
+pub mod indexer;
+
+pub use indexer::Indexer;
