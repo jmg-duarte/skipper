@@ -1,0 +1,50 @@
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS nodes (
+    symbol        TEXT PRIMARY KEY,
+    kind          INTEGER NOT NULL,
+    name          TEXT NOT NULL,
+    file          TEXT NOT NULL,
+    start_line    INTEGER NOT NULL,
+    start_col     INTEGER NOT NULL,
+    end_line      INTEGER NOT NULL,
+    end_col       INTEGER NOT NULL,
+    signature     TEXT,
+    documentation TEXT,
+    indexer       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS nodes_file ON nodes(file);
+CREATE INDEX IF NOT EXISTS nodes_kind ON nodes(kind);
+
+CREATE TABLE IF NOT EXISTS edges (
+    src   TEXT NOT NULL,
+    dst   TEXT NOT NULL,
+    kind  INTEGER NOT NULL,
+    file  TEXT NOT NULL DEFAULT '',
+    line  INTEGER NOT NULL DEFAULT -1,
+    PRIMARY KEY (src, dst, kind, file, line)
+);
+CREATE INDEX IF NOT EXISTS edges_dst ON edges(dst, kind);
+CREATE INDEX IF NOT EXISTS edges_src ON edges(src, kind);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(
+    name,
+    content='nodes',
+    content_rowid='rowid'
+);
+
+CREATE TRIGGER IF NOT EXISTS nodes_fts_insert AFTER INSERT ON nodes BEGIN
+    INSERT INTO nodes_fts(rowid, name) VALUES (new.rowid, new.name);
+END;
+
+CREATE TRIGGER IF NOT EXISTS nodes_fts_delete AFTER DELETE ON nodes BEGIN
+    INSERT INTO nodes_fts(nodes_fts, rowid, name) VALUES ('delete', old.rowid, old.name);
+END;
+
+CREATE TRIGGER IF NOT EXISTS nodes_fts_update AFTER UPDATE ON nodes BEGIN
+    INSERT INTO nodes_fts(nodes_fts, rowid, name) VALUES ('delete', old.rowid, old.name);
+    INSERT INTO nodes_fts(rowid, name) VALUES (new.rowid, new.name);
+END;

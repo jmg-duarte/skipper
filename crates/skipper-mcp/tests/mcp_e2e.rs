@@ -1,0 +1,169 @@
+use rmcp::model::CallToolRequestParams;
+use rmcp::{ClientHandler, ServiceExt};
+use skipper_mcp::SkipperServer;
+use skipper_store::{Edge, Node, Store};
+use tempfile::tempdir;
+
+fn make_test_store() -> (tempfile::TempDir, Store) {
+    let dir = tempdir().unwrap();
+    let store = Store::open(&dir.path().join("test.db")).unwrap();
+
+    store
+        .upsert_node(&Node {
+            symbol: "test_crate::foo".to_owned(),
+            kind: 17,
+            name: "foo".to_owned(),
+            file: "src/lib.rs".to_owned(),
+            start_line: 0,
+            start_col: 0,
+            end_line: 4,
+            end_col: 1,
+            signature: Some("pub fn foo()".to_owned()),
+            documentation: Some("Does foo.".to_owned()),
+            indexer: "test".to_owned(),
+        })
+        .unwrap();
+
+    store
+        .upsert_node(&Node {
+            symbol: "test_crate::bar".to_owned(),
+            kind: 17,
+            name: "bar".to_owned(),
+            file: "src/lib.rs".to_owned(),
+            start_line: 6,
+            start_col: 0,
+            end_line: 9,
+            end_col: 1,
+            signature: None,
+            documentation: None,
+            indexer: "test".to_owned(),
+        })
+        .unwrap();
+
+    store
+        .upsert_edge(&Edge {
+            src: "test_crate::bar".to_owned(),
+            dst: "test_crate::foo".to_owned(),
+            kind: 0,
+            file: Some("src/lib.rs".to_owned()),
+            line: Some(7),
+        })
+        .unwrap();
+
+    (dir, store)
+}
+
+async fn make_client(
+    store: Store,
+) -> rmcp::service::RunningService<rmcp::RoleClient, impl ClientHandler> {
+    let server = SkipperServer::new(store);
+    let (server_transport, client_transport) = tokio::io::duplex(65536);
+    tokio::spawn(async move {
+        if let Ok(svc) = server.serve(server_transport).await {
+            let _ = svc.waiting().await;
+        }
+    });
+    ().serve(client_transport).await.unwrap()
+}
+
+#[tokio::test]
+async fn tools_list_returns_five_tools() {
+    let (_dir, store) = make_test_store();
+    let client = make_client(store).await;
+    let result = client.peer().list_tools(Default::default()).await.unwrap();
+    assert_eq!(result.tools.len(), 5);
+    let names: Vec<_> = result.tools.iter().map(|t| t.name.as_ref()).collect();
+    assert!(names.contains(&"skipper_search"));
+    assert!(names.contains(&"skipper_node"));
+    assert!(names.contains(&"skipper_callers"));
+    assert!(names.contains(&"skipper_callees"));
+    assert!(names.contains(&"skipper_status"));
+}
+
+#[tokio::test]
+async fn skipper_status_returns_counts() {
+    let (_dir, store) = make_test_store();
+    let client = make_client(store).await;
+    let result = client
+        .peer()
+        .call_tool(CallToolRequestParams::new("skipper_status"))
+        .await
+        .unwrap();
+    assert!(!result.is_error.unwrap_or(false));
+    let text = result.content[0].as_text().unwrap().text.as_str();
+    assert!(text.contains("nodes: 2"), "expected nodes: 2 in {text:?}");
+    assert!(text.contains("edges: 1"), "expected edges: 1 in {text:?}");
+}
+
+#[tokio::test]
+async fn skipper_search_finds_symbol() {
+    let (_dir, store) = make_test_store();
+    let client = make_client(store).await;
+    let args = serde_json::json!({"query": "foo"});
+    let result = client
+        .peer()
+        .call_tool(
+            CallToolRequestParams::new("skipper_search")
+                .with_arguments(args.as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    assert!(!result.is_error.unwrap_or(false));
+    let text = result.content[0].as_text().unwrap().text.as_str();
+    assert!(text.contains("test_crate::foo"), "got: {text:?}");
+}
+
+#[tokio::test]
+async fn skipper_node_returns_details() {
+    let (_dir, store) = make_test_store();
+    let client = make_client(store).await;
+    let args = serde_json::json!({"symbol": "test_crate::foo"});
+    let result = client
+        .peer()
+        .call_tool(
+            CallToolRequestParams::new("skipper_node")
+                .with_arguments(args.as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    assert!(!result.is_error.unwrap_or(false));
+    let text = result.content[0].as_text().unwrap().text.as_str();
+    assert!(text.contains("test_crate::foo"));
+    assert!(text.contains("pub fn foo()"));
+}
+
+#[tokio::test]
+async fn skipper_callers_finds_edge() {
+    let (_dir, store) = make_test_store();
+    let client = make_client(store).await;
+    let args = serde_json::json!({"symbol": "test_crate::foo", "depth": 2});
+    let result = client
+        .peer()
+        .call_tool(
+            CallToolRequestParams::new("skipper_callers")
+                .with_arguments(args.as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    assert!(!result.is_error.unwrap_or(false));
+    let text = result.content[0].as_text().unwrap().text.as_str();
+    assert!(text.contains("test_crate::bar"), "got: {text:?}");
+}
+
+#[tokio::test]
+async fn skipper_callees_finds_edge() {
+    let (_dir, store) = make_test_store();
+    let client = make_client(store).await;
+    let args = serde_json::json!({"symbol": "test_crate::bar", "depth": 2});
+    let result = client
+        .peer()
+        .call_tool(
+            CallToolRequestParams::new("skipper_callees")
+                .with_arguments(args.as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    assert!(!result.is_error.unwrap_or(false));
+    let text = result.content[0].as_text().unwrap().text.as_str();
+    assert!(text.contains("test_crate::foo"), "got: {text:?}");
+}

@@ -1,0 +1,17 @@
+[package]
+name = "skipper-indexers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["rust-analyzer"]
+rust-analyzer = []
+
+[dependencies]
+skipper-core.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+tracing.workspace = true
+tokio = { workspace = true, features = ["process", "fs"] }

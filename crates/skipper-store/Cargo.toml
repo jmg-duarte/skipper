@@ -1,0 +1,12 @@
+[package]
+name = "skipper-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+tracing.workspace = true
