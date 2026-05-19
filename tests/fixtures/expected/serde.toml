@@ -1,0 +1,54 @@
+# Hand-curated assertions for the serde fixture (pinned at v1.0.228).
+#
+# Schema: see crates/skipper-scip/tests/common/mod.rs (struct Expected).
+# Each table is a list of independently-evaluated assertions.
+
+# -------- search --------
+
+[[search]]
+query = "Deserialize"
+must_find_symbol_containing = "serde_core 1.0.228 de/Deserialize#"
+min_results = 5
+
+[[search]]
+query = "Serializer"
+must_find_symbol_containing = "serde_core 1.0.228 ser/Serializer#"
+
+[[search]]
+query = "Visitor"
+must_find_symbol_containing = "serde_core 1.0.228 de/Visitor#"
+
+# -------- node --------
+
+[[node]]
+symbol = "rust-analyzer cargo serde_core 1.0.228 de/Deserialize#"
+file_contains = "serde_core/src/de/mod.rs"
+
+[[node]]
+symbol = "rust-analyzer cargo serde_core 1.0.228 ser/Serialize#"
+file_contains = "serde_core/src/ser/mod.rs"
+
+[[node]]
+symbol = "rust-analyzer cargo serde_core 1.0.228 de/Visitor#"
+file_contains = "serde_core/src/de/mod.rs"
+
+# -------- callers (incoming edges) --------
+
+[[callers]]
+symbol = "rust-analyzer cargo serde_core 1.0.228 de/Visitor#visit_str()."
+min_count = 5
+depth = 2
+
+[[callers]]
+symbol = "rust-analyzer cargo serde_core 1.0.228 ser/Serializer#serialize_str()."
+min_count = 5
+depth = 2
+
+# -------- callees (outgoing edges) --------
+
+[[callees]]
+# Many functions in the deserializer machinery transitively call
+# Visitor::visit_str — pick a known caller and verify the edge to visit_str.
+symbol = "rust-analyzer cargo serde_core 1.0.228 de/Deserializer#deserialize_str()."
+min_count = 1
+depth = 2

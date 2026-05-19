@@ -10,7 +10,3 @@
 .claude/settings.local.json
 # Local MCP server config — contains absolute paths
 .mcp.json
-# Fixture repos cloned for testing; set up as submodules before committing
-tests/fixtures/serde/
-tests/fixtures/ripgrep/
-tests/fixtures/tokio/

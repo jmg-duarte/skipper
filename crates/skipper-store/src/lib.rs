@@ -97,15 +97,20 @@ impl Store {
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Node>> {
+        // SCIP `Local` kind: deprioritize so traits/functions surface ahead of
+        // shadowed local variables that happen to share a name.
+        const KIND_LOCAL: i32 = 61;
         let pattern = format!("{query}*");
         let mut stmt = self.conn.prepare(
             "SELECT n.symbol, n.kind, n.name, n.file, n.start_line, n.start_col, \
                     n.end_line, n.end_col, n.signature, n.documentation, n.indexer \
              FROM nodes n JOIN nodes_fts ON n.rowid = nodes_fts.rowid \
-             WHERE nodes_fts MATCH ?1 LIMIT ?2",
+             WHERE nodes_fts MATCH ?1 \
+             ORDER BY (n.name = ?2) DESC, (n.kind != ?3) DESC, rank \
+             LIMIT ?4",
         )?;
         let nodes = stmt
-            .query_map(params![pattern, limit as i64], row_to_node)?
+            .query_map(params![pattern, query, KIND_LOCAL, limit as i64], row_to_node)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(nodes)
     }

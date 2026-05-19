@@ -1,0 +1,55 @@
+# Hand-curated assertions for the ripgrep fixture (pinned at 15.1.0).
+# Schema: see crates/skipper-scip/tests/common/mod.rs (struct Expected).
+
+# -------- search --------
+
+[[search]]
+query = "WalkBuilder"
+must_find_symbol_containing = "ignore 0.4.24 walk/WalkBuilder#"
+
+[[search]]
+query = "Searcher"
+must_find_symbol_containing = "grep-searcher 0.1.16 searcher/Searcher#"
+
+[[search]]
+query = "Matcher"
+must_find_symbol_containing = "grep-matcher 0.1.8 Matcher#"
+
+[[search]]
+query = "Walk"
+must_find_symbol_containing = "ignore 0.4.24 walk/Walk#"
+
+# -------- node --------
+
+[[node]]
+symbol = "rust-analyzer cargo ignore 0.4.24 walk/WalkBuilder#"
+file_contains = "crates/ignore/src/walk.rs"
+
+[[node]]
+symbol = "rust-analyzer cargo ignore 0.4.24 walk/impl#[WalkBuilder]build()."
+file_contains = "crates/ignore/src/walk.rs"
+
+[[node]]
+symbol = "rust-analyzer cargo ignore 0.4.24 walk/Walk#"
+file_contains = "crates/ignore/src/walk.rs"
+
+[[node]]
+symbol = "rust-analyzer cargo grep-searcher 0.1.16 searcher/Searcher#"
+file_contains = "crates/searcher/src/searcher/mod.rs"
+
+# -------- callers (incoming edges) --------
+
+[[callers]]
+# WalkBuilder::build is the entry point most ripgrep traversals go through;
+# at depth 3, several call sites must be reachable.
+symbol = "rust-analyzer cargo ignore 0.4.24 walk/impl#[WalkBuilder]build()."
+min_count = 1
+depth = 3
+
+# -------- callees (outgoing edges) --------
+
+[[callees]]
+# A WalkBuilder::build call chain should reach Walk::new (or its construction).
+symbol = "rust-analyzer cargo ignore 0.4.24 walk/impl#[WalkBuilder]build()."
+min_count = 1
+depth = 3

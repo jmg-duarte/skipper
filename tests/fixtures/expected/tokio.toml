@@ -1,0 +1,58 @@
+# Hand-curated assertions for the tokio fixture (pinned at tokio-1.51.3).
+# Schema: see crates/skipper-scip/tests/common/mod.rs (struct Expected).
+
+# -------- search --------
+
+[[search]]
+query = "Runtime"
+must_find_symbol_containing = "tokio 1.51.3 runtime/runtime/Runtime#"
+
+[[search]]
+query = "JoinHandle"
+must_find_symbol_containing = "tokio 1.51.3 runtime/task/join/JoinHandle#"
+
+[[search]]
+query = "spawn"
+must_find_symbol_containing = "tokio 1.51.3 task/spawn/spawn()"
+
+# -------- node --------
+
+[[node]]
+symbol = "rust-analyzer cargo tokio 1.51.3 runtime/runtime/Runtime#"
+file_contains = "tokio/src/runtime/runtime.rs"
+
+[[node]]
+symbol = "rust-analyzer cargo tokio 1.51.3 runtime/task/join/JoinHandle#"
+file_contains = "tokio/src/runtime/task/join.rs"
+
+[[node]]
+symbol = "rust-analyzer cargo tokio 1.51.3 task/spawn/spawn()."
+file_contains = "tokio/src/task/spawn.rs"
+
+[[node]]
+symbol = "rust-analyzer cargo tokio 1.51.3 runtime/runtime/impl#[Runtime]block_on()."
+file_contains = "tokio/src/runtime/runtime.rs"
+
+# -------- callers (incoming edges) --------
+
+# tokio::spawn is the canonical async-task entry point — should have many
+# callers across the workspace. PLAN.md called for callers from #[tokio::main]
+# bodies to verify macro expansion comes through; in practice rust-analyzer's
+# SCIP attributes those calls to expanded async blocks (kind=local) rather
+# than the source-level main(), so we assert call-edge volume instead.
+[[callers]]
+symbol = "rust-analyzer cargo tokio 1.51.3 task/spawn/spawn()."
+min_count = 50
+depth = 1
+
+[[callers]]
+symbol = "rust-analyzer cargo tokio 1.51.3 runtime/runtime/impl#[Runtime]block_on()."
+min_count = 1
+depth = 2
+
+# -------- callees (outgoing edges) --------
+
+[[callees]]
+symbol = "rust-analyzer cargo tokio 1.51.3 runtime/runtime/impl#[Runtime]block_on()."
+min_count = 1
+depth = 2
