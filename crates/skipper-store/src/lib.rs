@@ -1,4 +1,5 @@
 use std::collections::{HashSet, VecDeque};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -9,6 +10,9 @@ const SCHEMA: &str = include_str!("schema.sql");
 pub struct Store {
     conn: Connection,
     path: PathBuf,
+    /// Advisory lock held for the lifetime of a staging `Store`. `None` for
+    /// regular (read/query) opens. Released on drop.
+    _lock: Option<File>,
 }
 
 #[derive(Debug)]
@@ -45,6 +49,7 @@ impl Store {
         Ok(Self {
             conn,
             path: path.to_path_buf(),
+            _lock: None,
         })
     }
 
@@ -52,17 +57,42 @@ impl Store {
         &self.path
     }
 
-    /// Open a fresh staging DB at `<target>.tmp` (any prior staging file is removed
-    /// first, including its WAL/SHM sidecars). Writes go into the staging DB until
-    /// you call [`Store::commit_swap`] to atomically replace `target`.
+    /// Open a fresh staging DB at `<target>.tmp`, holding an exclusive advisory
+    /// lock on `<target>.lock` for the lifetime of the returned `Store`.
+    ///
+    /// Any prior staging file is removed first (including WAL/SHM sidecars).
+    /// Writes go into the staging DB until you call [`Store::commit_swap`] to
+    /// atomically replace `target`. The lock serializes concurrent writers
+    /// (e.g. `skipper sync` racing the MCP server's watcher), preventing two
+    /// writers from clobbering each other's staging file.
+    ///
+    /// This call **blocks** if another writer holds the lock; for tests or
+    /// non-blocking probes, use [`Store::try_open_staging`].
     pub fn open_staging(target: &Path) -> Result<Self> {
+        Self::open_staging_inner(target, true)
+    }
+
+    /// Non-blocking variant: returns `Ok(None)` if another writer holds the
+    /// lock instead of waiting.
+    pub fn try_open_staging(target: &Path) -> Result<Option<Self>> {
+        match Self::open_staging_inner(target, false) {
+            Ok(s) => Ok(Some(s)),
+            Err(e) if e.downcast_ref::<WouldBlock>().is_some() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn open_staging_inner(target: &Path, blocking: bool) -> Result<Self> {
         let staging = staging_path(target);
         if let Some(parent) = staging.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
+        let lock = acquire_lock(target, blocking)?;
         remove_db_files(&staging)?;
-        Self::open(&staging)
+        let mut store = Self::open(&staging)?;
+        store._lock = Some(lock);
+        Ok(store)
     }
 
     /// Atomically replace `target` with the staging DB.
@@ -248,6 +278,66 @@ pub fn staging_path(target: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Path of the sibling lockfile used to serialize writers.
+///
+/// We don't lock the live DB itself because:
+/// 1. `commit_swap` renames a fresh inode into place; `flock` binds to the
+///    inode, so a second writer arriving after the rename would acquire a
+///    *different* lock on the new inode and race past.
+/// 2. On Windows, `File::lock` uses `LockFileEx` over the entire file, which
+///    would conflict with SQLite's own byte-range locks inside the running
+///    MCP server.
+///
+/// A stable sibling file sidesteps both. The file is never renamed; SQLite
+/// never opens it; flock semantics are sufficient.
+pub fn lock_path(target: &Path) -> PathBuf {
+    let mut s = target.as_os_str().to_owned();
+    s.push(".lock");
+    PathBuf::from(s)
+}
+
+/// Sentinel error returned by `acquire_lock` when the caller asked for a
+/// non-blocking attempt and another writer already holds the lock.
+#[derive(Debug)]
+struct WouldBlock;
+
+impl std::fmt::Display for WouldBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another writer holds the staging lock")
+    }
+}
+
+impl std::error::Error for WouldBlock {}
+
+fn acquire_lock(target: &Path, blocking: bool) -> Result<File> {
+    let path = lock_path(target);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("opening lockfile {}", path.display()))?;
+    if blocking {
+        file.lock()
+            .with_context(|| format!("locking {}", path.display()))?;
+    } else {
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Err(WouldBlock.into()),
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(anyhow::Error::from(e)
+                    .context(format!("try_lock {}", path.display())));
+            }
+        }
+    }
+    Ok(file)
+}
+
 fn remove_db_files(path: &Path) -> Result<()> {
     remove_if_exists(path)?;
     remove_sidecars(path)
@@ -339,5 +429,92 @@ mod tests {
         // Second staging round must start clean.
         let staging = Store::open_staging(&target).unwrap();
         assert_eq!(staging.node_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn open_staging_creates_lockfile() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("skipper.db");
+        let _staging = Store::open_staging(&target).unwrap();
+        assert!(
+            lock_path(&target).exists(),
+            "expected lockfile next to staging DB"
+        );
+    }
+
+    #[test]
+    fn try_open_staging_returns_none_when_locked() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("skipper.db");
+        let _staging = Store::open_staging(&target).unwrap();
+
+        // Second non-blocking attempt while the first is alive should yield
+        // None, not block and not error.
+        let blocked = Store::try_open_staging(&target).unwrap();
+        assert!(blocked.is_none());
+    }
+
+    #[test]
+    fn try_open_staging_succeeds_after_commit() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("skipper.db");
+
+        let staging = Store::open_staging(&target).unwrap();
+        staging.commit_swap(&target).unwrap();
+
+        // Lock should be released after commit_swap consumed the staging Store.
+        let second = Store::try_open_staging(&target).unwrap();
+        assert!(second.is_some());
+    }
+
+    #[test]
+    fn try_open_staging_succeeds_after_drop() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("skipper.db");
+
+        {
+            let _staging = Store::open_staging(&target).unwrap();
+        } // dropped without commit; lock released
+
+        let next = Store::try_open_staging(&target).unwrap();
+        assert!(next.is_some());
+    }
+
+    #[test]
+    fn open_staging_blocks_concurrent_writer() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("skipper.db");
+        let staging1 = Store::open_staging(&target).unwrap();
+
+        let target_clone = target.clone();
+        let second_acquired = Arc::new(AtomicBool::new(false));
+        let acquired_flag = second_acquired.clone();
+        let t2 = thread::spawn(move || {
+            let start = Instant::now();
+            let staging2 = Store::open_staging(&target_clone).unwrap();
+            acquired_flag.store(true, Ordering::SeqCst);
+            (start.elapsed(), staging2)
+        });
+
+        // Give the second thread time to attempt acquisition.
+        thread::sleep(Duration::from_millis(150));
+        assert!(
+            !second_acquired.load(Ordering::SeqCst),
+            "second open_staging unexpectedly acquired the lock while the first was alive",
+        );
+
+        // Releasing the first writer should unblock the second.
+        staging1.commit_swap(&target).unwrap();
+
+        let (elapsed, _staging2) = t2.join().unwrap();
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "expected second open_staging to block ~150 ms; got {elapsed:?}"
+        );
     }
 }
