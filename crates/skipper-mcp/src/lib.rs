@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -7,6 +7,15 @@ use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use skipper_store::Store;
+
+mod watcher;
+
+/// Controls file-watch behavior for [`run`]. CLI decides; library executes.
+#[derive(Debug, Clone)]
+pub enum WatchConfig {
+    Disabled,
+    Enabled { workspace: PathBuf },
+}
 
 #[derive(Deserialize, JsonSchema)]
 struct SearchParams {
@@ -39,6 +48,12 @@ impl SkipperServer {
         Self {
             store: Arc::new(Mutex::new(store)),
         }
+    }
+
+    /// Handle to the live store. The watcher uses this to atomically replace
+    /// the inner `Store` after a successful re-index + swap.
+    pub fn store_handle(&self) -> Arc<Mutex<Store>> {
+        self.store.clone()
     }
 }
 
@@ -153,9 +168,19 @@ fn format_edges(edges: &[skipper_store::Edge]) -> String {
 #[tool_handler]
 impl ServerHandler for SkipperServer {}
 
-pub async fn run(db_path: &Path) -> Result<()> {
+pub async fn run(db_path: &Path, watch: WatchConfig) -> Result<()> {
     let store = Store::open(db_path)?;
     let server = SkipperServer::new(store);
+
+    let _watcher = match watch {
+        WatchConfig::Disabled => None,
+        WatchConfig::Enabled { workspace } => Some(watcher::spawn(
+            workspace,
+            db_path.to_path_buf(),
+            server.store_handle(),
+        )?),
+    };
+
     let service = server.serve(rmcp::transport::io::stdio()).await?;
     service.waiting().await?;
     Ok(())

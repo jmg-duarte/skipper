@@ -9,15 +9,26 @@ Name: **skipper** — SCIP is pronounced "skip", and a skipper navigates.
 
 ## Status
 
-Phases 0–2 are complete (scaffold, vertical slice, MCP server) — manual-test milestone reached. See SUMMARY-01.md, SUMMARY-02.md, SUMMARY-03.md for details and implementation realities to remember.
+Phases 0–5 are complete. Indexer trait + refactor landed (commit `7c5dcc3`), fixture-backed quality tests are green across serde / ripgrep / tokio (commit `9ad112b`), and the watcher + atomic-swap sync path landed in Phase 5. See SUMMARY-01.md, SUMMARY-02.md, SUMMARY-03.md for Phase 0–2 implementation notes.
 
 | Phase | State |
 |---|---|
-| 3 — `Indexer` trait + refactor | ⏭ next |
-| 4 — Index quality tests | ⏳ pending |
-| 5 — File watcher + incremental sync | ⏳ pending |
-| 6 — Impact + context tools | ⏳ pending |
+| 3 — `Indexer` trait + refactor | ✅ done (`7c5dcc3`) |
+| 4 — Index quality tests | ✅ done (`9ad112b`) |
+| 5 — File watcher + incremental sync | ✅ done |
+| 6 — Impact + context tools | ⏭ next |
 | 7 — Latency benchmarks | ⏳ pending |
+
+### Open follow-ups
+
+Real defects / known limitations the gate caught. Don't let them rot — address before or during the phase that depends on them.
+
+- **No `impl` edges from rust-analyzer's SCIP.** `is_implementation` relationships aren't emitted on any of the three fixtures (0 impl edges across the board). The PLAN.md trait-impl assertion can't be written until ingest gains an alternate path (likely: synthesize impl edges from SCIP `Kind` info on impl-block definitions). Blocks the `impact` tool in Phase 6 if not fixed first.
+- **Macro-expansion attribution gap.** `#[tokio::main]` callers of `tokio::spawn` route through expanded async blocks (kind=Local), not back to source-level `main()`. Currently tokio.toml asserts call-edge volume instead. May be a rust-analyzer SCIP limitation; revisit once the watcher exists and we can A/B with smaller hand-written cases.
+- ~~**DB corruption under concurrent CLI + MCP access.**~~ ✅ Fixed in Phase 5: all index/sync paths write to `<db>.tmp` via `Store::open_staging` and atomically rename via `Store::commit_swap`. MCP server reopens its `Arc<Mutex<Store>>` after every swap.
+- **No `.gitignore` honoring in the watcher.** Phase 5 hard-codes `target/`, `.skipper/`, `.git/` exclusions by directory name. A file under e.g. `crates/foo/vendor/` would still trigger a re-index. v2 work item: integrate the `ignore` crate (already a workspace dep) into the watcher's `path_is_relevant` check.
+- **Watcher re-runs the full `rust-analyzer scip .` per debounced batch.** The default `index_incremental` impl re-runs the full indexer, so every change pays the full index cost. On `tokio` this is ~30s, which is a real interactive nuisance during edit-heavy sessions. v2 work item: switch to `ra_ap_*` in-process or invent a per-file mode for `rust-analyzer scip`.
+- **No lockfile protecting the staging path.** A concurrent `skipper sync` and `skipper serve --watch` both write to `<db>.tmp` and would clobber each other. v1 mitigation: don't run them at the same time. v2: take an exclusive file lock on `<db>.tmp` before opening staging.
 
 ---
 
@@ -64,7 +75,7 @@ A single static binary that:
 
 ---
 
-## Phase 3 — `Indexer` trait + refactor ⏭ NEXT
+## Phase 3 — `Indexer` trait + refactor ✅ DONE
 
 **Goal:** Now that you've used skipper for real and the shape is settled, split the Phase 1 work behind a trait so future backends slot in cleanly.
 
@@ -119,7 +130,7 @@ pub trait Indexer: Send + Sync {
 
 ---
 
-## Phase 4 — Index quality tests (Benchmark Layer 1)
+## Phase 4 — Index quality tests (Benchmark Layer 1) ✅ DONE
 
 **Goal:** Prove the graph isn't silently lying. These tests are the regression gate for everything that follows.
 
@@ -141,7 +152,7 @@ Commit assertions as `tests/fixtures/<repo>/expected.toml` so they're inspectabl
 
 ---
 
-## Phase 5 — File watcher + incremental sync
+## Phase 5 — File watcher + incremental sync ✅ DONE
 
 **Goal:** Keep the graph fresh as you edit, so manual testing reflects real-time state.
 
@@ -229,5 +240,5 @@ Commit assertions as `tests/fixtures/<repo>/expected.toml` so they're inspectabl
 ## Suggested phase ordering
 
 ```
-3 → 4 → 5 → 6 → 7   ← we are here, starting at 3.
+3 → 4 → 5 → 6 → 7   ← we are here, starting at 6.
 ```

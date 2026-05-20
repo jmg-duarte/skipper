@@ -6,9 +6,14 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+skipper-core.workspace = true
+skipper-indexers.workspace = true
+skipper-scip.workspace = true
 skipper-store.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
+notify.workspace = true
+notify-debouncer-full.workspace = true
 rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true

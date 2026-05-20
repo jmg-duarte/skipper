@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use skipper_mcp::WatchConfig;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -23,6 +24,16 @@ enum Commands {
         #[arg(default_value = ".")]
         path: PathBuf,
     },
+    /// Re-run the indexer and atomically swap the DB.
+    ///
+    /// v1: equivalent to `index` since the default `index_incremental` impl
+    /// re-runs the full indexer. The atomic swap means it's safe to call
+    /// while `skipper serve` is running.
+    Sync {
+        /// Path to the workspace root (must contain Cargo.toml)
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
     /// Search the index with a text query
     Query {
         text: String,
@@ -38,6 +49,14 @@ enum Commands {
         /// Path to the skipper.db file
         #[arg(long, default_value = ".skipper/skipper.db")]
         db: PathBuf,
+        /// Workspace to watch for changes (overrides the path derived from
+        /// `--db`). If neither is set and `--db` looks like
+        /// `<ws>/.skipper/skipper.db`, the workspace is derived from `<ws>`.
+        #[arg(long)]
+        watch: Option<PathBuf>,
+        /// Disable file watching even if a workspace could be derived.
+        #[arg(long, conflicts_with = "watch")]
+        no_watch: bool,
     },
 }
 
@@ -50,13 +69,26 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     match cli.command {
-        Commands::Index { path } => cmd_index(path).await,
+        Commands::Index { path } => run_index(path, IndexMode::Full).await,
+        Commands::Sync { path } => run_index(path, IndexMode::Incremental).await,
         Commands::Query { text, db, limit } => cmd_query(text, db, limit),
-        Commands::Serve { db } => skipper_mcp::run(&db).await,
+        Commands::Serve {
+            db,
+            watch,
+            no_watch,
+        } => {
+            let watch = resolve_watch(&db, watch, no_watch);
+            skipper_mcp::run(&db, watch).await
+        }
     }
 }
 
-async fn cmd_index(workspace: PathBuf) -> Result<()> {
+enum IndexMode {
+    Full,
+    Incremental,
+}
+
+async fn run_index(workspace: PathBuf, mode: IndexMode) -> Result<()> {
     let workspace = workspace
         .canonicalize()
         .context("workspace path does not exist")?;
@@ -76,21 +108,47 @@ async fn cmd_index(workspace: PathBuf) -> Result<()> {
 
     let skipper_dir = workspace.join(".skipper");
     std::fs::create_dir_all(&skipper_dir)?;
-
     let db_path = skipper_dir.join("skipper.db");
-    let store = skipper_store::Store::open(&db_path)?;
-    store.clear()?;
 
-    let scip_path = indexer.index(&workspace, &skipper_dir).await?;
-    skipper_scip::ingest(&scip_path, &store, indexer.as_ref())?;
+    let scip_path = match mode {
+        IndexMode::Full => indexer.index(&workspace, &skipper_dir).await?,
+        IndexMode::Incremental => {
+            indexer
+                .index_incremental(&workspace, &[], &skipper_dir)
+                .await?
+        }
+    };
 
-    let nodes = store.node_count()?;
-    let edges = store.edge_count()?;
+    let staging = skipper_store::Store::open_staging(&db_path)?;
+    skipper_scip::ingest(&scip_path, &staging, indexer.as_ref())?;
+    let nodes = staging.node_count()?;
+    let edges = staging.edge_count()?;
+    staging.commit_swap(&db_path)?;
+
     eprintln!(
         "indexed {nodes} nodes, {edges} edges → {}",
         db_path.display()
     );
     Ok(())
+}
+
+fn resolve_watch(db: &std::path::Path, explicit: Option<PathBuf>, no_watch: bool) -> WatchConfig {
+    if no_watch {
+        return WatchConfig::Disabled;
+    }
+    if let Some(workspace) = explicit {
+        return WatchConfig::Enabled { workspace };
+    }
+    // Derive: <ws>/.skipper/skipper.db -> <ws>
+    let derived = db
+        .parent()
+        .filter(|p| p.file_name().is_some_and(|n| n == ".skipper"))
+        .and_then(|p| p.parent())
+        .map(PathBuf::from);
+    match derived {
+        Some(workspace) => WatchConfig::Enabled { workspace },
+        None => WatchConfig::Disabled,
+    }
 }
 
 fn cmd_query(text: String, db: PathBuf, limit: usize) -> Result<()> {
