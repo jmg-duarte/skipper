@@ -6,9 +6,12 @@
 //!
 //! Unlike the binary indexer in `rust_analyzer.rs` (which spawns
 //! `rust-analyzer scip`), this one keeps an `AnalysisHost` + `Vfs` warm in
-//! `self.state` so subsequent incremental syncs (Phase 6b) can reuse cached
-//! salsa queries instead of paying `cargo metadata` + proc-macro startup
-//! on every change.
+//! `self.state`. Phase 6 wires the warm state through `index_incremental`:
+//! second and subsequent syncs in the same process feed only the changed
+//! files into `Vfs::set_file_contents`, drain via `take_changes`, and
+//! `AnalysisHost::apply_change` — letting salsa skip work for everything
+//! that didn't move. Crate-graph edits (`Cargo.toml`/`Cargo.lock`) and any
+//! workspace mismatch fall through to the cold full-load path.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -20,11 +23,12 @@ use ide::{
     StaticIndex, StaticIndexedFile, SymbolInformationKind, TextRange, TokenId, TokenStaticData,
     VendoredLibrariesConfig,
 };
+use ide_db::ChangeWithProcMacros;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scip::types::{self as scip_types, SymbolInformation};
 use skipper_core::Indexer;
 use tracing::{info, warn};
-use vfs::{AbsPathBuf, FileId, Vfs};
+use vfs::{AbsPathBuf, FileId, Vfs, VfsPath};
 
 pub struct RustAnalyzerInprocIndexer {
     state: Arc<Mutex<Option<InprocState>>>,
@@ -38,7 +42,6 @@ impl Default for RustAnalyzerInprocIndexer {
     }
 }
 
-#[allow(dead_code)] // host + vfs read in Phase 6b for warm incremental sync.
 struct InprocState {
     workspace: AbsPathBuf,
     host: AnalysisHost,
@@ -67,6 +70,23 @@ impl Indexer for RustAnalyzerInprocIndexer {
             .await
             .map_err(|e| anyhow!("ra-inproc index task panicked: {e}"))?
     }
+
+    async fn index_incremental(
+        &self,
+        workspace: &Path,
+        changed: &[PathBuf],
+        out_dir: &Path,
+    ) -> Result<PathBuf> {
+        let state = self.state.clone();
+        let workspace = workspace.to_path_buf();
+        let changed = changed.to_vec();
+        let out_dir = out_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            incremental_blocking(&state, &workspace, &changed, &out_dir)
+        })
+        .await
+        .map_err(|e| anyhow!("ra-inproc incremental task panicked: {e}"))?
+    }
 }
 
 fn index_blocking(
@@ -74,10 +94,7 @@ fn index_blocking(
     workspace: &Path,
     out_dir: &Path,
 ) -> Result<PathBuf> {
-    info!(
-        "ra-inproc: loading workspace at {}",
-        workspace.display()
-    );
+    info!("ra-inproc: loading workspace at {}", workspace.display());
     let start = std::time::Instant::now();
 
     let abs_workspace = workspace
@@ -135,12 +152,117 @@ fn index_blocking(
     Ok(scip_path)
 }
 
-fn emit_scip(
-    host: &AnalysisHost,
-    vfs: &Vfs,
-    root: &AbsPathBuf,
+fn incremental_blocking(
+    state: &Arc<Mutex<Option<InprocState>>>,
+    workspace: &Path,
+    changed: &[PathBuf],
     out_dir: &Path,
 ) -> Result<PathBuf> {
+    let abs_workspace = workspace
+        .canonicalize()
+        .with_context(|| format!("canonicalize {}", workspace.display()))?;
+    let root = AbsPathBuf::assert_utf8(abs_workspace).normalize();
+
+    // Crate-graph changes are out of scope: fall through to cold load so
+    // load_workspace_at rebuilds the crate graph and source roots.
+    let crate_graph_changed = changed.iter().any(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "Cargo.toml" || n == "Cargo.lock")
+    });
+
+    {
+        let mut guard = state.lock().expect("ra-inproc state mutex poisoned");
+        let stale = guard.as_ref().is_none_or(|s| s.workspace != root);
+        if stale || crate_graph_changed {
+            // Drop stale state so index_blocking starts fresh.
+            *guard = None;
+            drop(guard);
+            if crate_graph_changed {
+                info!("ra-inproc: crate-graph change detected, cold-loading workspace");
+            } else {
+                info!("ra-inproc: cold-loading (no warm state for this workspace)");
+            }
+            return index_blocking(state, workspace, out_dir);
+        }
+
+        let st = guard.as_mut().expect("checked just above");
+
+        let start = std::time::Instant::now();
+        let mut change = ChangeWithProcMacros::default();
+
+        for path in changed {
+            let raw_abs = if path.is_absolute() {
+                path.clone()
+            } else {
+                workspace.join(path)
+            };
+            // Match the canonicalized paths Vfs holds — without this, a file
+            // we set_file_contents on would be a *different* FileId from the
+            // one load_workspace_at allocated, and salsa would re-parse from
+            // scratch on both. Fall back to the joined path on failure
+            // (e.g., deleted files).
+            let abs = raw_abs.canonicalize().unwrap_or(raw_abs);
+            let abs_utf8 = match abs.to_str().and_then(|s| AbsPathBuf::try_from(s).ok()) {
+                Some(p) => p.normalize(),
+                None => {
+                    warn!(
+                        "ra-inproc: skipping non-utf8 or non-absolute path: {}",
+                        abs.display()
+                    );
+                    continue;
+                }
+            };
+            let vfs_path = VfsPath::from(abs_utf8);
+
+            match std::fs::read(&abs) {
+                Ok(bytes) => {
+                    st.vfs.set_file_contents(vfs_path, Some(bytes));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    st.vfs.set_file_contents(vfs_path, None);
+                }
+                Err(e) => return Err(anyhow!("read {}: {e}", abs.display())),
+            }
+        }
+
+        let mut applied_any = false;
+        for (_, file) in st.vfs.take_changes() {
+            match file.change {
+                vfs::Change::Create(v, _) | vfs::Change::Modify(v, _) => {
+                    match String::from_utf8(v) {
+                        Ok(text) => {
+                            change.change_file(file.file_id, Some(text));
+                            applied_any = true;
+                        }
+                        Err(_) => warn!(
+                            "ra-inproc: non-utf8 contents for file_id {:?}, skipping",
+                            file.file_id
+                        ),
+                    }
+                }
+                vfs::Change::Delete => {
+                    change.change_file(file.file_id, None);
+                    applied_any = true;
+                }
+            }
+        }
+
+        if applied_any {
+            st.host.apply_change(change);
+        }
+
+        let scip_path = emit_scip(&st.host, &st.vfs, &st.workspace, out_dir)?;
+        info!(
+            "ra-inproc: warm incremental sync ({} files) in {:?}",
+            changed.len(),
+            start.elapsed()
+        );
+        Ok(scip_path)
+    }
+}
+
+fn emit_scip(host: &AnalysisHost, vfs: &Vfs, root: &AbsPathBuf, out_dir: &Path) -> Result<PathBuf> {
     let db = host.raw_database();
     let analysis = host.analysis();
 
@@ -209,9 +331,7 @@ fn emit_scip(
                         if is_inherent_impl {
                             false
                         } else {
-                            warn!(
-                                "ra-inproc: duplicate scip symbol {symbol} at {relative_path}"
-                            );
+                            warn!("ra-inproc: duplicate scip symbol {symbol} at {relative_path}");
                             true
                         }
                     } else {
@@ -258,7 +378,8 @@ fn emit_scip(
             continue;
         }
 
-        let position_encoding = scip_types::PositionEncoding::UTF8CodeUnitOffsetFromLineStart.into();
+        let position_encoding =
+            scip_types::PositionEncoding::UTF8CodeUnitOffsetFromLineStart.into();
         documents.push(scip_types::Document {
             relative_path,
             language: "rust".to_owned(),

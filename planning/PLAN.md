@@ -11,21 +11,26 @@ Name: **skipper** — SCIP is pronounced "skip", and a skipper navigates.
 
 Phases 0–5 are complete (see `git log` for history; SUMMARY-01.md … SUMMARY-04.md document early phases).
 
-This cycle landed the in-process `ra_ap_*` indexer for the cold path behind the `ra-inproc` cargo feature (default off). The binary `rust-analyzer scip` invocation stays compiled in and is preferred when `ra-inproc` is off, so the existing fallback path keeps working. Warm incremental sync (the second half of the ra_ap_* story) is the next deliverable.
+Phase 6a landed in commit `c85ad89`: the in-process `ra_ap_*` indexer for the cold full-index path, behind the `ra-inproc` cargo feature (default off). The binary `rust-analyzer scip` invocation stays compiled in and remains the default, so existing users keep their current path. When `ra-inproc` is enabled the new indexer wins via registry order + `find(detect)` selection.
+
+Phase 6 (warm incremental sync) lands here: `RustAnalyzerInprocIndexer::index_incremental` now reuses the warm `AnalysisHost` + `Vfs` from `self.state`, drives source changes through `Vfs::set_file_contents` + `take_changes` + `ChangeWithProcMacros`, and re-emits SCIP via the cached salsa graph. Acceptance: `inproc_warm.rs` shows cold ≈ 14s vs warm ≈ 20ms on a single-file edit (~700× speedup) against a synthetic crate. Cargo.toml/Cargo.lock edits and workspace mismatches cold-fall-through to a full reload.
+
+Phases were renumbered when the ra_ap_* split was inserted ahead of impact/context and benchmarks. New numbering below; SUMMARY-04.md's reference to "Phase 6 = impact + context tools" matches the **new Phase 7**.
 
 | Phase | State |
 |---|---|
-| Warm incremental ra_ap_* sync (override `index_incremental`, apply VFS diffs, re-emit) | ⏭ next |
-| 6 — Impact + context tools | ⏳ pending |
-| 7 — Latency benchmarks | ⏳ pending |
+| 6 — Warm incremental ra_ap_* sync | ✅ done |
+| 7 — Impact + context tools | ⏭ next |
+| 8 — Latency benchmarks | ⏳ pending |
 
 ### Open follow-ups
 
 Defects / known limitations the gates caught. Don't let them rot — address before or during the phase that depends on them.
 
-- **No `impl` edges from rust-analyzer's SCIP.** `is_implementation` relationships aren't emitted on any of the three fixtures (0 impl edges across the board). The trait-impl assertion can't be written until ingest gains an alternate path (likely: synthesize impl edges from SCIP `Kind` info on impl-block definitions). **Blocks the `impact` tool in Phase 6 if not fixed first.**
+- **No `impl` edges from rust-analyzer's SCIP.** `is_implementation` relationships aren't emitted on any of the three fixtures (0 impl edges across the board). The trait-impl assertion can't be written until ingest gains an alternate path (likely: synthesize impl edges from SCIP `Kind` info on impl-block definitions). **Blocks the `impact` tool in Phase 7 if not fixed first.**
 - **Macro-expansion attribution gap.** `#[tokio::main]` callers of `tokio::spawn` route through expanded async blocks (kind=Local), not back to source-level `main()`. Currently `tokio.toml` asserts call-edge volume instead. May be a rust-analyzer SCIP limitation; revisit with smaller hand-written cases when convenient.
-- **`ra_ap_*` warm state held but unused.** The in-process indexer stashes `AnalysisHost` + `Vfs` after each `index()` call, but the trait's default `index_incremental` still calls `index()` (cold full re-load). Until that override lands, every watcher debounced batch on a `ra-inproc` build still pays ~30s. **This is the warm-incremental phase listed in Status above.**
+- **No runtime auto-fallback when in-proc fails.** If `load_workspace_at` errors at runtime, we surface the error rather than falling through to the binary indexer. Rare in practice (toolchain drift, OOM); revisit if it bites.
+- **Warm incremental can't pick up new files outside existing source roots.** `Vfs::set_file_contents` auto-allocates a `FileId` for unseen paths, but rust-analyzer's source-root partition is set once during `load_workspace_at` and not re-derived on incremental sync. New `.rs` files inside an existing crate's `src/` directory work (they fall under the crate's source root), but a file that would create a new crate or move outside any source root would be silently dropped on the warm path. Falls back to cold load when `Cargo.toml`/`Cargo.lock` change; revisit if users hit the in-between case.
 - **Nested `.gitignore`s in the watcher.** v1 reads only the workspace-root `.gitignore`. A `.gitignore` in `crates/foo/` is ignored. v2: per-directory cache, or `WalkBuilder` semantics inside the matcher.
 
 ---
@@ -73,7 +78,46 @@ A single static binary that:
 
 ---
 
-## Phase 6 — Impact + context tools
+## Phase 6 — Warm incremental ra_ap_* sync
+
+**Goal:** Make 2nd+ syncs in a long-running `skipper serve --watch` (or repeated `skipper sync .` invocations within a single process) sub-second by reusing the held `AnalysisHost` + `Vfs` from Phase 6a, instead of cold-loading the workspace each time.
+
+**Background:** Phase 6a (commit `f4e9cda`) added `RustAnalyzerInprocIndexer` and stashes `InprocState { workspace, host, vfs }` after each `index()`. The trait's default `index_incremental` still calls `index()` (cold load), so every debounced batch pays the ~30s `load_workspace_at` cost. This phase wires the warm path through.
+
+**Build:**
+
+- Override `Indexer::index_incremental(workspace, changed, out_dir)` on `RustAnalyzerInprocIndexer`.
+- **Cold-fall-through.** If `self.state` is `None` or its `workspace` doesn't match the call's workspace, drop the stale state and delegate to `index_blocking` (full cold load + restash). If `Cargo.toml` or any `Cargo.lock` is in `changed`, also cold-load — crate-graph changes are out of scope for this phase.
+- **Warm path.** Lock `self.state` for the duration of the sync:
+  1. For each `changed` path: read the file from disk (or detect deletion); call `state.vfs.set_file_contents(VfsPath::from(abs), contents)`.
+  2. Drain via `state.vfs.take_changes()`.
+  3. Fold the resulting `ChangedFile`s into a `hir::ChangeWithProcMacros`.
+  4. `state.host.apply_change(change)`.
+  5. Re-emit SCIP via the existing `emit_scip(&state.host, &state.vfs, &state.workspace, out_dir)`. Salsa's per-query caches make this near-free for files that didn't move.
+
+**API verification needed before implementing** (against pinned `ra_ap_* 0.0.333`):
+
+- `ChangeWithProcMacros` construction — is `change_file(file_id, Option<Arc<str>>)` still the method? Where does the type re-export from (`hir::`, `ide_db::base_db::`)?
+- `AnalysisHost::apply_change(change)` — confirm signature; older revisions took plain `Change`, not `ChangeWithProcMacros`.
+- File creation (new `.rs` file appears): does `vfs.set_file_contents` on an unknown path auto-assign a `FileId`, or do we need to register through the source-root config?
+- File deletion: does `set_file_contents(path, None)` suffice, or do we need a separate `vfs.delete(path)`?
+
+**Acceptance:**
+
+- 1st `skipper sync .` on `tests/fixtures/tokio` (cold load): ~30s, unchanged vs Phase 6a.
+- 2nd `skipper sync .` after a single-file edit, **same process** (long-running test harness — `cargo sync` from CLI spawns a fresh process so the state is cold per invocation): **< 1s wall time.** Headline criterion.
+- `inproc_compare.rs` still passes — semantic equivalence preserved across the warm path.
+- New test (`inproc_warm.rs`): index serde, edit a function in a tempdir clone, run `index_incremental`, assert the resulting store reflects the mutation (the new symbol appears in `search`, the old one's edges change).
+
+**Out of scope (defer to a later phase if it bites):**
+
+- Crate-graph changes (`Cargo.toml` edits, new deps). Fall through to cold load.
+- Selective per-file SCIP emission. Re-emit the whole graph and rely on salsa caches.
+- Cancellation: a second sync arriving while one is in progress just blocks on the mutex. Watcher debouncing already batches close-in-time events.
+
+---
+
+## Phase 7 — Impact + context tools
 
 **Goal:** The two non-trivial graph queries that earn the agent-efficiency win.
 
@@ -93,7 +137,7 @@ A single static binary that:
 
 ---
 
-## Phase 7 — Latency benchmarks (Benchmark Layer 2)
+## Phase 8 — Latency benchmarks (Benchmark Layer 2)
 
 **Goal:** Quantify and pin the performance budget so regressions are caught early.
 
