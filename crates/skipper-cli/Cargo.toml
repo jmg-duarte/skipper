@@ -9,6 +9,14 @@ rust-version.workspace = true
 name = "skipper"
 path = "src/main.rs"
 
+[features]
+default = ["rust-analyzer"]
+rust-analyzer = ["skipper-indexers/rust-analyzer"]
+# In-process ra_ap_* indexer with warm incremental sync. See
+# crates/skipper-indexers for the trade-offs; in short, heavier build,
+# sub-second incremental re-index after the first cold load.
+ra-inproc = ["skipper-indexers/ra-inproc"]
+
 [dependencies]
 skipper-core.workspace = true
 skipper-scip.workspace = true

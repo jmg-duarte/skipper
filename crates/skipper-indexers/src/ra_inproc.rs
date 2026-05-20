@@ -109,10 +109,17 @@ fn index_blocking(
     // which leaves a lot of edges on the table compared to what
     // `rust-analyzer scip` emits via its own config. Explicitly opt into the
     // ones the binary indexer enables.
+    //
+    // `SKIPPER_CARGO_FEATURES` selects which crate features rust-analyzer
+    // resolves against (otherwise feature-gated modules are invisible to
+    // the indexer). Format mirrors cargo's: `all` for `--all-features`,
+    // or a comma-separated list (optionally prefixed with `!default,` to
+    // disable default features). Unset = cargo's defaults.
     let cargo_config = project_model::CargoConfig {
         all_targets: true,
         set_test: true,
         sysroot: Some(project_model::RustLibSource::Discover),
+        features: parse_features_env(),
         ..Default::default()
     };
     let num_worker_threads = std::thread::available_parallelism()
@@ -150,6 +157,40 @@ fn index_blocking(
     });
 
     Ok(scip_path)
+}
+
+/// Parses `SKIPPER_CARGO_FEATURES` into a `CargoFeatures` selection.
+///
+/// - Unset or empty → cargo's defaults (default features on, no extras).
+/// - `"all"` → `CargoFeatures::All` (equivalent to `--all-features`).
+/// - Comma-separated list → those features are activated. Including the
+///   literal token `!default` disables the default feature set, matching
+///   `cargo --no-default-features`.
+fn parse_features_env() -> project_model::CargoFeatures {
+    let raw = match std::env::var("SKIPPER_CARGO_FEATURES") {
+        Ok(s) => s,
+        Err(_) => return project_model::CargoFeatures::default(),
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return project_model::CargoFeatures::default();
+    }
+    if trimmed.eq_ignore_ascii_case("all") {
+        return project_model::CargoFeatures::All;
+    }
+    let mut features = Vec::new();
+    let mut no_default_features = false;
+    for token in trimmed.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        if token == "!default" {
+            no_default_features = true;
+        } else {
+            features.push(token.to_owned());
+        }
+    }
+    project_model::CargoFeatures::Selected {
+        features,
+        no_default_features,
+    }
 }
 
 fn incremental_blocking(
