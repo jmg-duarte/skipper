@@ -12,6 +12,7 @@ skipper-scip.workspace = true
 skipper-store.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
+ignore.workspace = true
 notify.workspace = true
 notify-debouncer-full.workspace = true
 rmcp.workspace = true

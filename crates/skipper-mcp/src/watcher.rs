@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use notify::{RecommendedWatcher, RecursiveMode};
 use notify_debouncer_full::{
     DebounceEventResult, Debouncer, RecommendedCache, new_debouncer,
@@ -14,9 +15,10 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
-/// Hard-coded directory names we never want the watcher to surface events for.
-/// Watching them would cause re-index loops (e.g. rust-analyzer touching
-/// `target/`, or our own writes to `.skipper/`).
+/// Hard-coded directory names we always skip, even if the workspace has no
+/// `.gitignore` or the gitignore patterns don't cover them. Watching these
+/// would cause re-index loops (rust-analyzer touching `target/`, our own
+/// writes to `.skipper/`) or surface noise (`.git/` internals).
 const IGNORED_DIR_COMPONENTS: &[&str] = &["target", ".skipper", ".git"];
 
 pub struct WatcherHandle {
@@ -63,10 +65,13 @@ pub fn spawn(
     std::fs::create_dir_all(&skipper_dir)
         .with_context(|| format!("creating {}", skipper_dir.display()))?;
 
+    let gitignore = Arc::new(build_gitignore(&workspace));
+
     let (tx, mut rx) = mpsc::channel::<Vec<PathBuf>>(8);
 
     let extensions_cb = extensions.clone();
     let workspace_cb = workspace.clone();
+    let gitignore_cb = gitignore.clone();
     let mut debouncer = new_debouncer(
         Duration::from_secs(2),
         None,
@@ -75,7 +80,7 @@ pub fn spawn(
                 let mut changed: Vec<PathBuf> = Vec::new();
                 for ev in events {
                     for p in &ev.event.paths {
-                        if path_is_relevant(p, &workspace_cb, &extensions_cb) {
+                        if path_is_relevant(p, &workspace_cb, &extensions_cb, &gitignore_cb) {
                             changed.push(p.clone());
                         }
                     }
@@ -120,6 +125,7 @@ fn path_is_relevant(
     path: &Path,
     workspace: &Path,
     extensions: &HashSet<String>,
+    gitignore: &Gitignore,
 ) -> bool {
     let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
         return false;
@@ -128,10 +134,41 @@ fn path_is_relevant(
         return false;
     }
     let rel = path.strip_prefix(workspace).unwrap_or(path);
-    !rel.components().any(|c| {
+    if rel.components().any(|c| {
         c.as_os_str()
             .to_str()
             .is_some_and(|s| IGNORED_DIR_COMPONENTS.contains(&s))
+    }) {
+        return false;
+    }
+    // `matched_path_or_any_parents` walks ancestors too, so a rule like
+    // `target/` correctly excludes `target/debug/foo.rs`.
+    if gitignore
+        .matched_path_or_any_parents(path, /* is_dir */ false)
+        .is_ignore()
+    {
+        return false;
+    }
+    true
+}
+
+/// Build a gitignore matcher from the workspace's root `.gitignore`.
+///
+/// v1 only reads the root file; nested `.gitignore`s in subdirectories are
+/// not honored. The hard-coded `IGNORED_DIR_COMPONENTS` list still applies
+/// on top, so projects without a `.gitignore` are not exposed to re-index
+/// loops on `target/`.
+fn build_gitignore(workspace: &Path) -> Gitignore {
+    let mut builder = GitignoreBuilder::new(workspace);
+    let root_gitignore = workspace.join(".gitignore");
+    if root_gitignore.is_file()
+        && let Some(e) = builder.add(&root_gitignore)
+    {
+        warn!(error = ?e, path = %root_gitignore.display(), "failed to load .gitignore");
+    }
+    builder.build().unwrap_or_else(|e| {
+        warn!(error = ?e, "failed to compile gitignore matcher; running without it");
+        Gitignore::empty()
     })
 }
 
@@ -174,15 +211,22 @@ async fn sync_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
+
+    fn empty_gitignore() -> Gitignore {
+        Gitignore::empty()
+    }
 
     #[test]
     fn relevant_rs_in_workspace() {
         let ws = PathBuf::from("/ws");
         let ext: HashSet<String> = ["rs".into()].into_iter().collect();
+        let gi = empty_gitignore();
         assert!(path_is_relevant(
             &PathBuf::from("/ws/src/lib.rs"),
             &ws,
-            &ext
+            &ext,
+            &gi
         ));
     }
 
@@ -190,20 +234,24 @@ mod tests {
     fn ignores_target_and_skipper_and_git() {
         let ws = PathBuf::from("/ws");
         let ext: HashSet<String> = ["rs".into()].into_iter().collect();
+        let gi = empty_gitignore();
         assert!(!path_is_relevant(
             &PathBuf::from("/ws/target/debug/build/foo.rs"),
             &ws,
-            &ext
+            &ext,
+            &gi
         ));
         assert!(!path_is_relevant(
             &PathBuf::from("/ws/.skipper/skipper.db"),
             &ws,
-            &ext
+            &ext,
+            &gi
         ));
         assert!(!path_is_relevant(
             &PathBuf::from("/ws/.git/hooks/x.rs"),
             &ws,
-            &ext
+            &ext,
+            &gi
         ));
     }
 
@@ -211,10 +259,98 @@ mod tests {
     fn ignores_wrong_extension() {
         let ws = PathBuf::from("/ws");
         let ext: HashSet<String> = ["rs".into()].into_iter().collect();
+        let gi = empty_gitignore();
         assert!(!path_is_relevant(
             &PathBuf::from("/ws/README.md"),
             &ws,
-            &ext
+            &ext,
+            &gi
+        ));
+    }
+
+    #[test]
+    fn gitignore_pattern_excludes_path() {
+        // Write a workspace with a .gitignore that excludes `vendor/`.
+        let dir = tempdir().unwrap();
+        let ws = dir.path().to_path_buf();
+        std::fs::write(ws.join(".gitignore"), "vendor/\ngenerated.rs\n").unwrap();
+
+        let gi = build_gitignore(&ws);
+        let ext: HashSet<String> = ["rs".into()].into_iter().collect();
+
+        // Directory pattern matches descendant files via parent walk.
+        assert!(!path_is_relevant(
+            &ws.join("crates/foo/vendor/lib.rs"),
+            &ws,
+            &ext,
+            &gi
+        ));
+        // File pattern matches the path itself.
+        assert!(!path_is_relevant(
+            &ws.join("src/generated.rs"),
+            &ws,
+            &ext,
+            &gi
+        ));
+        // Non-matching .rs file under workspace passes through.
+        assert!(path_is_relevant(
+            &ws.join("src/lib.rs"),
+            &ws,
+            &ext,
+            &gi
+        ));
+    }
+
+    #[test]
+    fn missing_gitignore_is_tolerated() {
+        // No .gitignore in the workspace — builder returns an empty matcher
+        // that ignores nothing, and the hard-coded list still applies.
+        let dir = tempdir().unwrap();
+        let ws = dir.path().to_path_buf();
+        let gi = build_gitignore(&ws);
+        let ext: HashSet<String> = ["rs".into()].into_iter().collect();
+
+        assert!(path_is_relevant(
+            &ws.join("src/lib.rs"),
+            &ws,
+            &ext,
+            &gi
+        ));
+        // target/ still rejected by the hard-coded safety net even without .gitignore.
+        assert!(!path_is_relevant(
+            &ws.join("target/debug/foo.rs"),
+            &ws,
+            &ext,
+            &gi
+        ));
+    }
+
+    #[test]
+    fn negation_rule_in_gitignore_re_includes_path() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().to_path_buf();
+        std::fs::write(
+            ws.join(".gitignore"),
+            "build/\n!build/keep.rs\n",
+        )
+        .unwrap();
+
+        let gi = build_gitignore(&ws);
+        let ext: HashSet<String> = ["rs".into()].into_iter().collect();
+
+        // Most files under build/ are ignored.
+        assert!(!path_is_relevant(
+            &ws.join("build/foo.rs"),
+            &ws,
+            &ext,
+            &gi
+        ));
+        // But an explicitly negated file is re-included.
+        assert!(path_is_relevant(
+            &ws.join("build/keep.rs"),
+            &ws,
+            &ext,
+            &gi
         ));
     }
 }
