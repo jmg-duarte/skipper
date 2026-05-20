@@ -8,6 +8,19 @@ rust-version.workspace = true
 [features]
 default = ["rust-analyzer"]
 rust-analyzer = []
+# In-process rust-analyzer via the ra_ap_* library crates. Heavy build-time
+# cost (pulls salsa, chalk, etc.) but enables warm incremental indexing once
+# Phase 6b lands. When both indexers are compiled in, ra-inproc is listed
+# first in `registry()` so it wins via `find(|i| i.detect(...))`.
+ra-inproc = [
+    "dep:ide",
+    "dep:ide-db",
+    "dep:load-cargo",
+    "dep:vfs",
+    "dep:project-model",
+    "dep:rustc-hash",
+    "dep:scip",
+]
 
 [dependencies]
 skipper-core.workspace = true
@@ -15,3 +28,11 @@ anyhow.workspace = true
 async-trait.workspace = true
 tracing.workspace = true
 tokio = { workspace = true, features = ["process", "fs"] }
+
+ide = { workspace = true, optional = true }
+ide-db = { workspace = true, optional = true }
+load-cargo = { workspace = true, optional = true }
+vfs = { workspace = true, optional = true }
+project-model = { workspace = true, optional = true }
+rustc-hash = { workspace = true, optional = true }
+scip = { workspace = true, optional = true }

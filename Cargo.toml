@@ -39,6 +39,17 @@ scip = "0.7"
 rmcp = { version = "1.7", features = ["server", "transport-io", "macros", "schemars"] }
 schemars = "1"
 
+# rust-analyzer library crates (ra_ap_*). All in lockstep; bump as a group.
+# Renamed via `package = ...` so SCIP-emission code lifted from
+# rust-analyzer's `crates/rust-analyzer/src/cli/scip.rs` ports without
+# rewriting imports.
+ide = { package = "ra_ap_ide", version = "0.0.333" }
+ide-db = { package = "ra_ap_ide_db", version = "0.0.333" }
+load-cargo = { package = "ra_ap_load-cargo", version = "0.0.333" }
+vfs = { package = "ra_ap_vfs", version = "0.0.333" }
+project-model = { package = "ra_ap_project_model", version = "0.0.333" }
+rustc-hash = "2"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

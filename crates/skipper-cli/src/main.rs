@@ -94,17 +94,20 @@ async fn run_index(workspace: PathBuf, mode: IndexMode) -> Result<()> {
         .context("workspace path does not exist")?;
 
     let indexers = skipper_indexers::registry();
-    let indexer = indexers
-        .first()
-        .context("no indexers compiled in; rebuild with at least one indexer feature enabled")?;
-
-    if !indexer.detect(&workspace) {
+    if indexers.is_empty() {
         anyhow::bail!(
-            "indexer {:?} does not recognize workspace at {}",
-            indexer.name(),
-            workspace.display()
+            "no indexers compiled in; rebuild with at least one indexer feature enabled"
         );
     }
+    let indexer = indexers
+        .into_iter()
+        .find(|i| i.detect(&workspace))
+        .with_context(|| {
+            format!(
+                "no compiled indexer recognized workspace at {}",
+                workspace.display()
+            )
+        })?;
 
     let skipper_dir = workspace.join(".skipper");
     std::fs::create_dir_all(&skipper_dir)?;
@@ -120,7 +123,7 @@ async fn run_index(workspace: PathBuf, mode: IndexMode) -> Result<()> {
     };
 
     let staging = skipper_store::Store::open_staging(&db_path)?;
-    skipper_scip::ingest(&scip_path, &staging, indexer.as_ref())?;
+    skipper_scip::ingest(&scip_path, &staging, &*indexer)?;
     let nodes = staging.node_count()?;
     let edges = staging.edge_count()?;
     staging.commit_swap(&db_path)?;

@@ -1,0 +1,518 @@
+//! In-process rust-analyzer indexer using the `ra_ap_*` library crates.
+//!
+//! The SCIP-emission logic is lifted nearly verbatim from rust-analyzer's
+//! `crates/rust-analyzer/src/cli/scip.rs`. When bumping the pinned ra_ap_*
+//! version, re-diff against upstream and pull in any structural changes.
+//!
+//! Unlike the binary indexer in `rust_analyzer.rs` (which spawns
+//! `rust-analyzer scip`), this one keeps an `AnalysisHost` + `Vfs` warm in
+//! `self.state` so subsequent incremental syncs (Phase 6b) can reuse cached
+//! salsa queries instead of paying `cargo metadata` + proc-macro startup
+//! on every change.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result, anyhow};
+use async_trait::async_trait;
+use ide::{
+    AnalysisHost, LineCol, Moniker, MonikerDescriptorKind, MonikerIdentifier, MonikerResult,
+    StaticIndex, StaticIndexedFile, SymbolInformationKind, TextRange, TokenId, TokenStaticData,
+    VendoredLibrariesConfig,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
+use scip::types::{self as scip_types, SymbolInformation};
+use skipper_core::Indexer;
+use tracing::{info, warn};
+use vfs::{AbsPathBuf, FileId, Vfs};
+
+pub struct RustAnalyzerInprocIndexer {
+    state: Arc<Mutex<Option<InprocState>>>,
+}
+
+impl Default for RustAnalyzerInprocIndexer {
+    fn default() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+#[allow(dead_code)] // host + vfs read in Phase 6b for warm incremental sync.
+struct InprocState {
+    workspace: AbsPathBuf,
+    host: AnalysisHost,
+    vfs: Vfs,
+}
+
+#[async_trait]
+impl Indexer for RustAnalyzerInprocIndexer {
+    fn name(&self) -> &'static str {
+        "rust-analyzer (in-process)"
+    }
+
+    fn detect(&self, workspace: &Path) -> bool {
+        workspace.join("Cargo.toml").is_file()
+    }
+
+    fn extensions(&self) -> &'static [&'static str] {
+        &["rs"]
+    }
+
+    async fn index(&self, workspace: &Path, out_dir: &Path) -> Result<PathBuf> {
+        let state = self.state.clone();
+        let workspace = workspace.to_path_buf();
+        let out_dir = out_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || index_blocking(&state, &workspace, &out_dir))
+            .await
+            .map_err(|e| anyhow!("ra-inproc index task panicked: {e}"))?
+    }
+}
+
+fn index_blocking(
+    state: &Arc<Mutex<Option<InprocState>>>,
+    workspace: &Path,
+    out_dir: &Path,
+) -> Result<PathBuf> {
+    info!(
+        "ra-inproc: loading workspace at {}",
+        workspace.display()
+    );
+    let start = std::time::Instant::now();
+
+    let abs_workspace = workspace
+        .canonicalize()
+        .with_context(|| format!("canonicalize {}", workspace.display()))?;
+    let root = AbsPathBuf::assert_utf8(abs_workspace).normalize();
+
+    // Drop any stale state before loading a fresh workspace.
+    *state.lock().expect("ra-inproc state mutex poisoned") = None;
+
+    // CargoConfig defaults skip sysroot discovery and `#[cfg(test)]` code,
+    // which leaves a lot of edges on the table compared to what
+    // `rust-analyzer scip` emits via its own config. Explicitly opt into the
+    // ones the binary indexer enables.
+    let cargo_config = project_model::CargoConfig {
+        all_targets: true,
+        set_test: true,
+        sysroot: Some(project_model::RustLibSource::Discover),
+        ..Default::default()
+    };
+    let num_worker_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let load_cargo_config = load_cargo::LoadCargoConfig {
+        load_out_dirs_from_check: true,
+        with_proc_macro_server: load_cargo::ProcMacroServerChoice::Sysroot,
+        prefill_caches: true,
+        num_worker_threads,
+        // 0 disables proc-macro expansion entirely. Setting to 1 matches
+        // load-cargo's own integration tests (`crates/load-cargo/src/lib.rs`)
+        // and is required to get derive macros (and thus most edges from
+        // serde-style codebases) emitted.
+        proc_macro_processes: 1,
+    };
+    let no_progress = &|s: String| info!("ra-inproc loading: {s}");
+
+    let (db, vfs, _proc_macro_server) = load_cargo::load_workspace_at(
+        root.as_path().as_ref(),
+        &cargo_config,
+        &load_cargo_config,
+        no_progress,
+    )
+    .context("load_workspace_at failed")?;
+    info!("ra-inproc: workspace loaded in {:?}", start.elapsed());
+
+    let host = AnalysisHost::with_database(db);
+    let scip_path = emit_scip(&host, &vfs, &root, out_dir)?;
+
+    *state.lock().expect("ra-inproc state mutex poisoned") = Some(InprocState {
+        workspace: root,
+        host,
+        vfs,
+    });
+
+    Ok(scip_path)
+}
+
+fn emit_scip(
+    host: &AnalysisHost,
+    vfs: &Vfs,
+    root: &AbsPathBuf,
+    out_dir: &Path,
+) -> Result<PathBuf> {
+    let db = host.raw_database();
+    let analysis = host.analysis();
+
+    let vendored_libs_config = VendoredLibrariesConfig::Included {
+        workspace_root: &root.clone().into(),
+    };
+    let si = StaticIndex::compute(&analysis, vendored_libs_config);
+
+    let metadata = scip_types::Metadata {
+        version: scip_types::ProtocolVersion::UnspecifiedProtocolVersion.into(),
+        tool_info: Some(scip_types::ToolInfo {
+            name: "skipper-ra-inproc".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            arguments: vec![],
+            special_fields: Default::default(),
+        })
+        .into(),
+        project_root: format!("file://{root}"),
+        text_document_encoding: scip_types::TextEncoding::UTF8.into(),
+        special_fields: Default::default(),
+    };
+
+    let mut documents = Vec::new();
+    let mut token_ids_referenced: FxHashSet<TokenId> = FxHashSet::default();
+    let mut token_ids_emitted: FxHashSet<TokenId> = FxHashSet::default();
+    let mut file_ids_emitted: FxHashSet<FileId> = FxHashSet::default();
+    let mut nonlocal_symbols_emitted: FxHashSet<String> = FxHashSet::default();
+    let mut symbol_generator = SymbolGenerator::default();
+
+    for StaticIndexedFile {
+        file_id, tokens, ..
+    } in si.files
+    {
+        symbol_generator.clear_document_local_state();
+
+        let Some(relative_path) = get_relative_filepath(vfs, root, file_id) else {
+            continue;
+        };
+        let line_index = ide_db::line_index(db, file_id);
+
+        let mut occurrences = Vec::new();
+        let mut symbols = Vec::new();
+
+        for (text_range, id) in tokens.into_iter() {
+            let token = si.tokens.get(id).unwrap();
+
+            let Some(TokenSymbols {
+                symbol,
+                enclosing_symbol,
+                is_inherent_impl,
+            }) = symbol_generator.token_symbols(id, token)
+            else {
+                continue;
+            };
+
+            let is_defined_in_this_document = match token.definition {
+                Some(def) => def.file_id == file_id,
+                _ => false,
+            };
+            if is_defined_in_this_document {
+                if token_ids_emitted.insert(id) {
+                    let is_local = symbol.starts_with("local ");
+                    let already_seen =
+                        !is_local && !nonlocal_symbols_emitted.insert(symbol.clone());
+                    let should_emit = if already_seen {
+                        if is_inherent_impl {
+                            false
+                        } else {
+                            warn!(
+                                "ra-inproc: duplicate scip symbol {symbol} at {relative_path}"
+                            );
+                            true
+                        }
+                    } else {
+                        true
+                    };
+                    if should_emit {
+                        symbols.push(compute_symbol_info(symbol.clone(), enclosing_symbol, token));
+                    }
+                }
+            } else {
+                token_ids_referenced.insert(id);
+            }
+
+            let is_definition = match token.definition {
+                Some(def) => def.file_id == file_id && def.range == text_range,
+                _ => false,
+            };
+
+            let mut symbol_roles: i32 = 0;
+            if is_definition {
+                symbol_roles |= scip_types::SymbolRole::Definition as i32;
+            }
+
+            let enclosing_range = match token.definition_body {
+                Some(def_body) if def_body.file_id == file_id => {
+                    text_range_to_scip_range(line_index, def_body.range)
+                }
+                _ => Vec::new(),
+            };
+
+            occurrences.push(scip_types::Occurrence {
+                range: text_range_to_scip_range(line_index, text_range),
+                symbol,
+                symbol_roles,
+                override_documentation: Vec::new(),
+                syntax_kind: Default::default(),
+                diagnostics: Vec::new(),
+                special_fields: Default::default(),
+                enclosing_range,
+            });
+        }
+
+        if occurrences.is_empty() {
+            continue;
+        }
+
+        let position_encoding = scip_types::PositionEncoding::UTF8CodeUnitOffsetFromLineStart.into();
+        documents.push(scip_types::Document {
+            relative_path,
+            language: "rust".to_owned(),
+            occurrences,
+            symbols,
+            text: String::new(),
+            position_encoding,
+            special_fields: Default::default(),
+        });
+        if !file_ids_emitted.insert(file_id) {
+            anyhow::bail!("invariant violation: SCIP document emitted for the same file twice");
+        }
+    }
+
+    // External symbols: referenced but not defined in any emitted document.
+    let mut external_symbols = Vec::new();
+    for id in token_ids_referenced.difference(&token_ids_emitted) {
+        let id = *id;
+        let token = si.tokens.get(id).unwrap();
+        let Some(definition) = token.definition else {
+            break;
+        };
+        let def_file_id = definition.file_id;
+        if file_ids_emitted.contains(&def_file_id) {
+            continue;
+        }
+        if get_relative_filepath(vfs, root, def_file_id).is_none() {
+            continue;
+        }
+        let Some(TokenSymbols {
+            symbol,
+            enclosing_symbol,
+            ..
+        }) = symbol_generator.token_symbols(id, token)
+        else {
+            continue;
+        };
+        external_symbols.push(compute_symbol_info(symbol, enclosing_symbol, token));
+    }
+
+    let index = scip_types::Index {
+        metadata: Some(metadata).into(),
+        documents,
+        external_symbols,
+        special_fields: Default::default(),
+    };
+
+    let out_path = out_dir.join("index.scip");
+    scip::write_message_to_file(&out_path, index)
+        .map_err(|err| anyhow!("failed to write SCIP to {}: {err}", out_path.display()))?;
+    info!("ra-inproc: SCIP index written to {}", out_path.display());
+    Ok(out_path)
+}
+
+// -------------------- lifted helpers from rust-analyzer cli/scip.rs --------------------
+
+#[derive(Clone)]
+struct TokenSymbols {
+    symbol: String,
+    enclosing_symbol: Option<String>,
+    is_inherent_impl: bool,
+}
+
+#[derive(Default)]
+struct SymbolGenerator {
+    token_to_symbols: FxHashMap<TokenId, Option<TokenSymbols>>,
+    local_count: usize,
+}
+
+impl SymbolGenerator {
+    fn clear_document_local_state(&mut self) {
+        self.local_count = 0;
+    }
+
+    fn token_symbols(&mut self, id: TokenId, token: &TokenStaticData) -> Option<TokenSymbols> {
+        let mut local_count = self.local_count;
+        let token_symbols = self
+            .token_to_symbols
+            .entry(id)
+            .or_insert_with(|| {
+                Some(match token.moniker.as_ref()? {
+                    MonikerResult::Moniker(moniker) => TokenSymbols {
+                        symbol: scip::symbol::format_symbol(moniker_to_symbol(moniker)),
+                        enclosing_symbol: None,
+                        // inherent impls are represented as impl#[SelfType]
+                        is_inherent_impl: matches!(
+                            &moniker.identifier.description[..],
+                            [.., descriptor, _]
+                                if descriptor.desc == MonikerDescriptorKind::Type
+                                    && descriptor.name == "impl"
+                        ),
+                    },
+                    MonikerResult::Local { enclosing_moniker } => {
+                        let local_symbol = scip::types::Symbol::new_local(local_count);
+                        local_count += 1;
+                        TokenSymbols {
+                            symbol: scip::symbol::format_symbol(local_symbol),
+                            enclosing_symbol: enclosing_moniker
+                                .as_ref()
+                                .map(moniker_to_symbol)
+                                .map(scip::symbol::format_symbol),
+                            is_inherent_impl: false,
+                        }
+                    }
+                })
+            })
+            .clone();
+        self.local_count = local_count;
+        token_symbols
+    }
+}
+
+fn moniker_to_symbol(moniker: &Moniker) -> scip_types::Symbol {
+    scip_types::Symbol {
+        scheme: "rust-analyzer".into(),
+        package: Some(scip_types::Package {
+            manager: "cargo".to_owned(),
+            name: moniker.package_information.name.clone(),
+            version: moniker
+                .package_information
+                .version
+                .clone()
+                .unwrap_or_else(|| ".".to_owned()),
+            special_fields: Default::default(),
+        })
+        .into(),
+        descriptors: moniker_descriptors(&moniker.identifier),
+        special_fields: Default::default(),
+    }
+}
+
+fn moniker_descriptors(identifier: &MonikerIdentifier) -> Vec<scip_types::Descriptor> {
+    use scip_types::descriptor::Suffix::*;
+    identifier
+        .description
+        .iter()
+        .map(|desc| {
+            new_descriptor_str(
+                &desc.name,
+                match desc.desc {
+                    MonikerDescriptorKind::Namespace => Namespace,
+                    MonikerDescriptorKind::Type => Type,
+                    MonikerDescriptorKind::Term => Term,
+                    MonikerDescriptorKind::Method => Method,
+                    MonikerDescriptorKind::TypeParameter => TypeParameter,
+                    MonikerDescriptorKind::Parameter => Parameter,
+                    MonikerDescriptorKind::Macro => Macro,
+                    MonikerDescriptorKind::Meta => Meta,
+                },
+            )
+        })
+        .collect()
+}
+
+fn new_descriptor_str(
+    name: &str,
+    suffix: scip_types::descriptor::Suffix,
+) -> scip_types::Descriptor {
+    scip_types::Descriptor {
+        name: name.to_owned(),
+        disambiguator: "".to_owned(),
+        suffix: suffix.into(),
+        special_fields: Default::default(),
+    }
+}
+
+fn compute_symbol_info(
+    symbol: String,
+    enclosing_symbol: Option<String>,
+    token: &TokenStaticData,
+) -> SymbolInformation {
+    let documentation = match &token.documentation {
+        Some(doc) => vec![doc.as_str().to_owned()],
+        None => vec![],
+    };
+    let position_encoding = scip_types::PositionEncoding::UTF8CodeUnitOffsetFromLineStart.into();
+    let signature_documentation = token.signature.clone().map(|text| scip_types::Document {
+        relative_path: "".to_owned(),
+        language: "rust".to_owned(),
+        text,
+        position_encoding,
+        ..Default::default()
+    });
+    scip_types::SymbolInformation {
+        symbol,
+        documentation,
+        relationships: Vec::new(),
+        special_fields: Default::default(),
+        kind: symbol_kind(token.kind).into(),
+        display_name: token.display_name.clone().unwrap_or_default(),
+        signature_documentation: signature_documentation.into(),
+        enclosing_symbol: enclosing_symbol.unwrap_or_default(),
+    }
+}
+
+fn symbol_kind(kind: SymbolInformationKind) -> scip_types::symbol_information::Kind {
+    use scip_types::symbol_information::Kind as ScipKind;
+    match kind {
+        SymbolInformationKind::AssociatedType => ScipKind::AssociatedType,
+        SymbolInformationKind::Attribute => ScipKind::Attribute,
+        SymbolInformationKind::Constant => ScipKind::Constant,
+        SymbolInformationKind::Enum => ScipKind::Enum,
+        SymbolInformationKind::EnumMember => ScipKind::EnumMember,
+        SymbolInformationKind::Field => ScipKind::Field,
+        SymbolInformationKind::Function => ScipKind::Function,
+        SymbolInformationKind::Macro => ScipKind::Macro,
+        SymbolInformationKind::Method => ScipKind::Method,
+        SymbolInformationKind::Module => ScipKind::Module,
+        SymbolInformationKind::Parameter => ScipKind::Parameter,
+        SymbolInformationKind::SelfParameter => ScipKind::SelfParameter,
+        SymbolInformationKind::StaticMethod => ScipKind::StaticMethod,
+        SymbolInformationKind::StaticVariable => ScipKind::StaticVariable,
+        SymbolInformationKind::Struct => ScipKind::Struct,
+        SymbolInformationKind::Trait => ScipKind::Trait,
+        SymbolInformationKind::TraitMethod => ScipKind::TraitMethod,
+        SymbolInformationKind::Type => ScipKind::Type,
+        SymbolInformationKind::TypeAlias => ScipKind::TypeAlias,
+        SymbolInformationKind::TypeParameter => ScipKind::TypeParameter,
+        SymbolInformationKind::Union => ScipKind::Union,
+        SymbolInformationKind::Variable => ScipKind::Variable,
+    }
+}
+
+fn text_range_to_scip_range(
+    line_index: &ide_db::line_index::LineIndex,
+    range: TextRange,
+) -> Vec<i32> {
+    let LineCol {
+        line: start_line,
+        col: start_col,
+    } = line_index.line_col(range.start());
+    let LineCol {
+        line: end_line,
+        col: end_col,
+    } = line_index.line_col(range.end());
+
+    if start_line == end_line {
+        vec![start_line as i32, start_col as i32, end_col as i32]
+    } else {
+        vec![
+            start_line as i32,
+            start_col as i32,
+            end_line as i32,
+            end_col as i32,
+        ]
+    }
+}
+
+fn get_relative_filepath(vfs: &Vfs, root: &AbsPathBuf, file_id: FileId) -> Option<String> {
+    Some(
+        vfs.file_path(file_id)
+            .as_path()?
+            .strip_prefix(root)?
+            .as_str()
+            .to_owned(),
+    )
+}

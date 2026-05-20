@@ -1,8 +1,13 @@
+// Each test file pulls this module in via `mod common;`, but typically only
+// uses a subset of the helpers — silence the dead_code warnings that result.
+#![allow(dead_code)]
+
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
+use skipper_core::Indexer;
 use skipper_store::Store;
 
 pub fn workspace_root() -> PathBuf {
@@ -46,22 +51,54 @@ pub fn indexed(name: &'static str) -> &'static FixtureStore {
 }
 
 fn build(name: &str) -> Result<FixtureStore> {
-    let fixture = fixture_path(name);
-    if !fixture.join("Cargo.toml").is_file() {
+    let fixture = ensure_fixture(name)?;
+    let indexers = skipper_indexers::registry();
+    let indexer = indexers
+        .into_iter()
+        .find(|i| i.detect(&fixture))
+        .with_context(|| {
+            format!(
+                "no compiled indexer recognized fixture at {}",
+                fixture.display()
+            )
+        })?;
+    build_with(name, &*indexer)
+}
+
+/// Build a `FixtureStore` against an explicitly chosen indexer.
+///
+/// Looks up the indexer in `skipper_indexers::registry()` by `name()`, then
+/// runs it against the fixture. The on-disk DB lives at
+/// `target/skipper-fixtures/<indexer-name>/<fixture>/skipper.db` so the
+/// binary vs in-process variants don't trample each other.
+pub fn indexed_with(name: &str, indexer_name: &str) -> Result<FixtureStore> {
+    let indexers = skipper_indexers::registry();
+    let indexer = indexers
+        .into_iter()
+        .find(|i| i.name() == indexer_name)
+        .with_context(|| {
+            format!("indexer {indexer_name:?} not present in registry")
+        })?;
+    build_with(name, &*indexer)
+}
+
+fn build_with(name: &str, indexer: &dyn Indexer) -> Result<FixtureStore> {
+    let fixture = ensure_fixture(name)?;
+    if !indexer.detect(&fixture) {
         anyhow::bail!(
-            "fixture {name} not initialized at {}; run `git submodule update --init --recursive`",
+            "indexer {:?} does not recognize fixture at {}",
+            indexer.name(),
             fixture.display()
         );
     }
 
     let cache_dir = workspace_root()
         .join("target/skipper-fixtures")
+        .join(indexer_dir_name(indexer.name()))
         .join(name);
     std::fs::create_dir_all(&cache_dir)?;
-
     let db_path = cache_dir.join("skipper.db");
 
-    // Reuse cached DB if it's populated.
     if db_path.exists() {
         let store = Store::open(&db_path)?;
         if store.node_count().unwrap_or(0) > 0 {
@@ -72,31 +109,45 @@ fn build(name: &str) -> Result<FixtureStore> {
     let store = Store::open(&db_path)?;
     store.clear()?;
 
-    let indexers = skipper_indexers::registry();
-    let indexer = indexers
-        .first()
-        .context("no indexers compiled in")?;
-
-    if !indexer.detect(&fixture) {
-        anyhow::bail!(
-            "indexer {:?} does not recognize fixture at {}",
-            indexer.name(),
-            fixture.display()
-        );
-    }
-
-    // rust-analyzer scip is async; spin up a single-threaded runtime to drive it.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let scip_path = rt
         .block_on(indexer.index(&fixture, &cache_dir))
-        .with_context(|| format!("indexing fixture {name} failed"))?;
+        .with_context(|| {
+            format!(
+                "indexing fixture {name} with {:?} failed",
+                indexer.name()
+            )
+        })?;
 
-    skipper_scip::ingest(&scip_path, &store, indexer.as_ref())
+    skipper_scip::ingest(&scip_path, &store, indexer)
         .with_context(|| format!("ingesting SCIP for {name} failed"))?;
 
     Ok(FixtureStore(Mutex::new(store)))
+}
+
+fn ensure_fixture(name: &str) -> Result<PathBuf> {
+    let fixture = fixture_path(name);
+    if !fixture.join("Cargo.toml").is_file() {
+        anyhow::bail!(
+            "fixture {name} not initialized at {}; run `git submodule update --init --recursive`",
+            fixture.display()
+        );
+    }
+    Ok(fixture)
+}
+
+fn indexer_dir_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 // -------------------- expected.toml schema --------------------

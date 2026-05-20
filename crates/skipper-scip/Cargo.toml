@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# Passthrough so `cargo test -p skipper-scip --features ra-inproc` enables the
+# in-process indexer in the fixture-quality tests.
+ra-inproc = ["skipper-indexers/ra-inproc"]
+
 [dependencies]
 skipper-core.workspace = true
 skipper-store.workspace = true
