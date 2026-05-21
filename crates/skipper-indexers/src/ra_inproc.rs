@@ -114,13 +114,36 @@ impl Indexer for RustAnalyzerInprocIndexer {
     }
 }
 
+/// Wrapper attached at sites where falling back to the binary
+/// `rust-analyzer scip` could plausibly recover (workspace load failures from
+/// toolchain drift, corrupt `Cargo.lock`, etc.). Failures *outside* these
+/// sites — bad out-dir permissions, invariant bails inside emit_scip — are
+/// surfaced directly because the binary indexer would hit the same issue.
+#[derive(Debug)]
+struct InprocLoadFailure(Box<dyn std::error::Error + Send + Sync + 'static>);
+
+impl std::fmt::Display for InprocLoadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ra-inproc workspace load failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for InprocLoadFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+fn is_recoverable_load_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|e| e.downcast_ref::<InprocLoadFailure>().is_some())
+}
+
 impl RustAnalyzerInprocIndexer {
-    /// If the in-proc attempt failed and binary fallback is available
-    /// (rust-analyzer feature compiled in, opt-out env not set, the failure
-    /// looks like a real load error rather than e.g. an out-dir write
-    /// permission issue we'd hit again), retry via the binary indexer.
-    ///
-    /// Otherwise surface the original error untouched.
+    /// Fall back to the binary `rust-analyzer scip` only when the in-proc
+    /// failure was tagged as a workspace-load problem. Other failures
+    /// (out-dir write, emit_scip invariant) would recur under the binary,
+    /// so we surface them directly.
     async fn maybe_fallback(
         &self,
         result: Result<PathBuf>,
@@ -131,13 +154,13 @@ impl RustAnalyzerInprocIndexer {
             Ok(p) => return Ok(p),
             Err(e) => e,
         };
-        if Self::fallback_disabled() {
+        if Self::fallback_disabled() || !is_recoverable_load_error(&err) {
             return Err(err);
         }
         #[cfg(feature = "rust-analyzer")]
         {
             warn!(
-                "ra-inproc indexing failed: {err:#}. \
+                "ra-inproc workspace load failed: {err:#}. \
                  Falling back to `rust-analyzer scip`. \
                  Set SKIPPER_RA_INPROC_NO_FALLBACK=1 to surface the original error."
             );
@@ -209,7 +232,7 @@ fn index_blocking(
         &load_cargo_config,
         no_progress,
     )
-    .context("load_workspace_at failed")?;
+    .map_err(|e| anyhow::Error::new(InprocLoadFailure(e.into())))?;
     info!("ra-inproc: workspace loaded in {:?}", start.elapsed());
 
     let host = AnalysisHost::with_database(db);
@@ -884,12 +907,13 @@ mod tests {
         ));
     }
 
+    // Combined into one test because parse_features_env reads a process-wide
+    // env var; cargo test runs unit tests in parallel by default, and separate
+    // tests would race each other.
     #[test]
-    fn parse_features_env_defaults() {
-        // Ensure SKIPPER_CARGO_FEATURES is not set so we exercise the default
-        // path without depending on test ordering.
-        // SAFETY: tests in this module run in the same process; this var is
-        // only inspected by parse_features_env, which we control.
+    fn parse_features_env_all_paths() {
+        // SAFETY: parse_features_env is the only reader of this env var and
+        // we serialize sequencing here within a single test thread.
         unsafe { std::env::remove_var("SKIPPER_CARGO_FEATURES") };
         match parse_features_env() {
             project_model::CargoFeatures::Selected {
@@ -899,27 +923,20 @@ mod tests {
                 assert!(features.is_empty());
                 assert!(!no_default_features);
             }
-            project_model::CargoFeatures::All => {
-                panic!("default should not be All")
-            }
+            project_model::CargoFeatures::All => panic!("default should not be All"),
         }
-    }
 
-    #[test]
-    fn parse_features_env_all_and_list() {
-        // SAFETY: parse_features_env is the only reader of this env var, and
-        // tests in this module run serially within a single process.
         unsafe { std::env::set_var("SKIPPER_CARGO_FEATURES", "ALL") };
-        assert!(matches!(parse_features_env(), project_model::CargoFeatures::All));
+        assert!(matches!(
+            parse_features_env(),
+            project_model::CargoFeatures::All
+        ));
 
-        unsafe {
-            std::env::set_var("SKIPPER_CARGO_FEATURES", "!default,foo,bar")
-        };
-        let f = parse_features_env();
+        unsafe { std::env::set_var("SKIPPER_CARGO_FEATURES", "!default,foo,bar") };
         if let project_model::CargoFeatures::Selected {
             features,
             no_default_features,
-        } = f
+        } = parse_features_env()
         {
             assert_eq!(features, vec!["foo".to_owned(), "bar".to_owned()]);
             assert!(no_default_features);
@@ -927,5 +944,16 @@ mod tests {
             panic!("expected Selected");
         }
         unsafe { std::env::remove_var("SKIPPER_CARGO_FEATURES") };
+    }
+
+    #[test]
+    fn is_recoverable_load_error_detects_marker() {
+        let raw: anyhow::Error = anyhow!("disk full");
+        assert!(!is_recoverable_load_error(&raw));
+
+        let tagged = anyhow::Error::new(InprocLoadFailure(
+            std::io::Error::other("toolchain mismatch").into(),
+        ));
+        assert!(is_recoverable_load_error(&tagged));
     }
 }
