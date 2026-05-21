@@ -613,7 +613,7 @@ fn emit_scip(host: &AnalysisHost, vfs: &Vfs, root: &AbsPathBuf, out_dir: &Path) 
         let id = *id;
         let token = si.tokens.get(id).unwrap();
         let Some(definition) = token.definition else {
-            break;
+            continue;
         };
         let def_file_id = definition.file_id;
         if file_ids_emitted.contains(&def_file_id) {
