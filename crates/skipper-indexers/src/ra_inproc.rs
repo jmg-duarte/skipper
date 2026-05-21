@@ -292,6 +292,29 @@ fn incremental_blocking(
             return index_blocking(state, workspace, out_dir);
         }
 
+        // New file detection. `Vfs::set_file_contents` auto-allocates a
+        // FileId for any unseen path, but the source-root partition is
+        // baked in at `load_workspace_at` time and isn't re-derived on
+        // incremental sync. A new .rs file that creates a fresh crate
+        // (or otherwise lives outside any existing source root) would
+        // become a FileId nobody owns — its contents are visible via
+        // FileText but no crate or module references it, so it has zero
+        // semantic effect. Detect "first time we've seen this path" and
+        // cold-fall-through; load_workspace_at then rebuilds the
+        // partition with the new file in place.
+        //
+        // We detect via `Vfs::file_id` — None means the path was never
+        // registered with the Vfs, so this is a brand-new file (or one
+        // that's been re-created after our prior state was dropped).
+        if let Some(st) = guard.as_ref()
+            && let Some(reason) = any_new_file(&st.vfs, workspace, changed)
+        {
+            info!("ra-inproc: new file detected ({reason}); cold-loading");
+            *guard = None;
+            drop(guard);
+            return index_blocking(state, workspace, out_dir);
+        }
+
         let st = guard.as_mut().expect("checked just above");
 
         let start = std::time::Instant::now();
@@ -366,6 +389,46 @@ fn incremental_blocking(
         );
         Ok(scip_path)
     }
+}
+
+/// Walks `changed` paths looking for one that's brand new to the Vfs.
+///
+/// "New" means: the file exists on disk *and* `Vfs::file_id` returns None
+/// for its canonicalized path — so no warm-state FileId is associated
+/// with it. We cold-fall-through in that case because the source-root
+/// partition (set during `load_workspace_at`) won't include the auto-
+/// allocated FileId, leaving the file semantically invisible despite the
+/// VFS having its contents.
+///
+/// Returns `Some(reason)` for the first new file found (used in log
+/// output) or `None` when every changed file is either already known to
+/// the Vfs or absent from disk (a pure deletion, which uses an existing
+/// FileId).
+fn any_new_file(vfs: &Vfs, workspace: &Path, changed: &[PathBuf]) -> Option<String> {
+    for path in changed {
+        let raw_abs = if path.is_absolute() {
+            path.clone()
+        } else {
+            workspace.join(path)
+        };
+        let Ok(abs) = raw_abs.canonicalize() else {
+            // canonicalize fails on non-existent paths — treat as deletion,
+            // which uses an existing FileId via set_file_contents(None).
+            continue;
+        };
+        let Some(abs_utf8) = abs
+            .to_str()
+            .and_then(|s| AbsPathBuf::try_from(s).ok())
+            .map(|p| p.normalize())
+        else {
+            continue;
+        };
+        let vfs_path = VfsPath::from(abs_utf8);
+        if vfs.file_id(&vfs_path).is_none() {
+            return Some(format!("{}", path.display()));
+        }
+    }
+    None
 }
 
 fn emit_scip(host: &AnalysisHost, vfs: &Vfs, root: &AbsPathBuf, out_dir: &Path) -> Result<PathBuf> {

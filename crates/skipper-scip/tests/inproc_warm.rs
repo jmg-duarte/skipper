@@ -129,6 +129,61 @@ fn warm_incremental_reflects_edit() {
     );
 }
 
+/// New file appearing in the workspace must trigger cold-load even when
+/// warm state exists. Without the new-file detection, `Vfs::set_file_contents`
+/// silently allocates a FileId for it, but rust-analyzer's source-root
+/// partition (set at `load_workspace_at` time) doesn't include it, so the
+/// new symbols are invisible to the analysis.
+#[test]
+fn warm_incremental_cold_loads_on_new_file() {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let workspace = tmp.path();
+    let src_dir = workspace.join("src");
+    std::fs::create_dir_all(&src_dir).expect("mkdir src");
+    std::fs::write(workspace.join("Cargo.toml"), CARGO_TOML.trim_start())
+        .expect("write Cargo.toml");
+    let lib_rs = src_dir.join("lib.rs");
+    // Initial lib.rs declares `mod added;` so the file we create later is
+    // wired into the crate graph by the cold reload. Without this `mod`
+    // declaration, even a cold load wouldn't see the new file.
+    std::fs::write(&lib_rs, "pub mod added;\npub fn original_function() -> u32 { 42 }\n")
+        .expect("write lib.rs");
+
+    let indexer = RustAnalyzerInprocIndexer::default();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let cold_dir = tmp.path().join("cold");
+    std::fs::create_dir_all(&cold_dir).expect("mkdir cold");
+    let _ = rt
+        .block_on(indexer.index(workspace, &cold_dir))
+        .expect("cold index");
+
+    // Now create a brand new source file the indexer has never seen.
+    let new_file = src_dir.join("added.rs");
+    std::fs::write(&new_file, "pub fn brand_new_function() -> u32 { 7 }\n")
+        .expect("write added.rs");
+
+    let warm_dir = tmp.path().join("warm");
+    std::fs::create_dir_all(&warm_dir).expect("mkdir warm");
+    let warm_scip = rt
+        .block_on(indexer.index_incremental(workspace, std::slice::from_ref(&new_file), &warm_dir))
+        .expect("incremental sync on new file");
+
+    let store = ingest_into_store(
+        &warm_scip,
+        &indexer,
+        tmp.path().join("warm.db").as_path(),
+        workspace,
+    );
+    // brand_new_function should show up in the resulting store. If the
+    // warm-only path had been taken, the file's FileId would be outside
+    // any source root and this assertion would fail.
+    assert_node_exists(&store, "brand_new_function");
+}
+
 fn ingest_into_store(
     scip_path: &Path,
     indexer: &dyn Indexer,
