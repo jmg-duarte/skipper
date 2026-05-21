@@ -179,12 +179,121 @@ fn ingest_index(
         }
     }
 
-    synthesize_impl_edges(&sym_info, store)?;
+    let sym_to_file = build_sym_to_file(index);
+    let per_file_imports = build_per_file_imports(index, &sym_info);
+
+    synthesize_impl_edges(&sym_info, &sym_to_file, &per_file_imports, store)?;
     if let Some(root) = workspace_root {
-        synthesize_derive_impl_edges(index, &sym_info, root, store)?;
+        synthesize_derive_impl_edges(index, &sym_info, &per_file_imports, root, store)?;
     }
 
     Ok(())
+}
+
+/// Build a `symbol → first defining file` map by walking definition occurrences
+/// across all documents. Used by `synthesize_impl_edges` so that, given an
+/// `impl#[X][T]` symbol, we can recover the file the impl lives in and
+/// consult that file's import scope when resolving `T`.
+///
+/// Multiple definitions of the same symbol (rare but possible for re-exports
+/// or duplicate emissions) keep the first one seen — deterministic given
+/// SCIP's stable document ordering.
+fn build_sym_to_file<'a>(index: &'a Index) -> HashMap<&'a str, &'a str> {
+    let mut sym_to_file: HashMap<&str, &str> = HashMap::new();
+    for doc in &index.documents {
+        for occ in &doc.occurrences {
+            if occ.symbol.is_empty() || (occ.symbol_roles & ROLE_DEFINITION) == 0 {
+                continue;
+            }
+            sym_to_file
+                .entry(occ.symbol.as_str())
+                .or_insert(doc.relative_path.as_str());
+        }
+    }
+    sym_to_file
+}
+
+/// Build a `(file, local_name) → fully-qualified symbol` map from import
+/// occurrences. SCIP marks `use` sites with `ROLE_IMPORT`; the occurrence's
+/// `symbol` is the imported path (e.g. `rust-analyzer cargo serde_core
+/// 1.0.228 de/Deserialize#`), and `sym_info[symbol].display_name` gives the
+/// name brought into scope (e.g. `Deserialize`).
+///
+/// We use this in `resolve_with_imports` to short-circuit ambiguous
+/// name-based lookups: if the file under inspection actually imports a
+/// `Deserialize`, that's almost certainly the trait we mean — no need for
+/// the same-package-deprefer heuristic that handles the no-import case.
+///
+/// `use foo::Bar as Alias` would in principle want `Alias → foo::Bar`. SCIP
+/// emits the import occurrence for the renamed name, so `display_name` is
+/// already `Alias` and the entry is correct.
+fn build_per_file_imports<'a>(
+    index: &'a Index,
+    sym_info: &HashMap<&'a str, &'a SymbolInformation>,
+) -> HashMap<(&'a str, &'a str), &'a str> {
+    let mut imports: HashMap<(&str, &str), &str> = HashMap::new();
+    for doc in &index.documents {
+        for occ in &doc.occurrences {
+            if (occ.symbol_roles & ROLE_IMPORT) == 0 {
+                continue;
+            }
+            if occ.symbol.is_empty() || occ.symbol.starts_with("local ") {
+                continue;
+            }
+            // Prefer the SymbolInformation display name (canonical). Fall back
+            // to the symbol's short name when SCIP didn't emit a SymbolInformation
+            // row for this symbol (happens for some cross-crate refs).
+            let name = sym_info
+                .get(occ.symbol.as_str())
+                .map(|si| si.display_name.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| symbol_short_name(occ.symbol.as_str()));
+            if name.is_empty() {
+                continue;
+            }
+            imports
+                .entry((doc.relative_path.as_str(), name))
+                .or_insert(occ.symbol.as_str());
+        }
+    }
+    imports
+}
+
+/// Resolve a name by consulting the file's own import scope first; fall back
+/// to the global name-based heuristic in `resolve_by_name`.
+///
+/// The fast path is the precise one: a `use foo::Bar` brings exactly one
+/// `Bar` into the file's scope, and that's almost certainly the `Bar` an
+/// `impl ... for Bar` or `#[derive(Bar)]` is referring to. The fallback path
+/// covers traits referenced without an explicit `use` (e.g. via fully
+/// qualified paths in source — `impl ::foo::Bar for ...` — which SCIP still
+/// names by simple identifier at the impl-block symbol level).
+fn resolve_with_imports<'a>(
+    name: &str,
+    current_file: Option<&str>,
+    imports: &HashMap<(&str, &str), &'a str>,
+    by_name: &HashMap<&str, Vec<&'a str>>,
+    same_pkg: Option<&str>,
+    same_pkg_bonus: i32,
+    require_trait_kind: bool,
+    trait_kind: i32,
+    sym_info: &HashMap<&str, &SymbolInformation>,
+) -> Option<&'a str> {
+    if let Some(file) = current_file
+        && let Some(&sym) = imports.get(&(file, name))
+        && sym_info.contains_key(sym)
+    {
+        return Some(sym);
+    }
+    resolve_by_name(
+        name,
+        by_name,
+        same_pkg,
+        same_pkg_bonus,
+        require_trait_kind,
+        trait_kind,
+        sym_info,
+    )
 }
 
 /// Scan each document's source file for `#[derive(Trait, …)]` over
@@ -200,6 +309,7 @@ fn ingest_index(
 fn synthesize_derive_impl_edges(
     index: &Index,
     sym_info: &HashMap<&str, &SymbolInformation>,
+    per_file_imports: &HashMap<(&str, &str), &str>,
     workspace_root: &Path,
     store: &Store,
 ) -> Result<()> {
@@ -267,8 +377,15 @@ fn synthesize_derive_impl_edges(
                 continue;
             };
             for trait_name in &traits {
-                let Some(trait_sym) = resolve_by_name(
+                // Imports-first: if the file says `use serde::Deserialize`,
+                // the derive's `Deserialize` is unambiguously that one — no
+                // need for the same-package-deprefer heuristic. Falls back
+                // when the derive uses a fully-qualified path or a glob-imported
+                // name that SCIP didn't materialize as a per-name occurrence.
+                let Some(trait_sym) = resolve_with_imports(
                     trait_name,
+                    Some(doc.relative_path.as_str()),
+                    per_file_imports,
                     &by_name,
                     src_pkg,
                     -10,
@@ -311,6 +428,8 @@ fn synthesize_derive_impl_edges(
 /// all of its implementors, which is what `impact_radius` builds on.
 fn synthesize_impl_edges(
     sym_info: &HashMap<&str, &SymbolInformation>,
+    sym_to_file: &HashMap<&str, &str>,
+    per_file_imports: &HashMap<(&str, &str), &str>,
     store: &Store,
 ) -> Result<()> {
     // name -> candidate symbol strings (for trait/receiver resolution).
@@ -345,19 +464,42 @@ fn synthesize_impl_edges(
         }
 
         let src_pkg = pkg_of(sym);
+        // The file the impl block lives in — if the SCIP doc landed a
+        // definition occurrence for the symbol. Used to consult that file's
+        // use-statement imports for accurate trait resolution.
+        let cur_file = sym_to_file.get(*sym).copied();
         // Receiver: same-package is correct nearly always (the impl block lives
         // alongside the type it impls for), so apply a positive bonus.
-        let Some(x_sym) = resolve_by_name(x_name, &by_name, src_pkg, 10, false, trait_kind, sym_info)
-        else {
+        let Some(x_sym) = resolve_with_imports(
+            x_name,
+            cur_file,
+            per_file_imports,
+            &by_name,
+            src_pkg,
+            10,
+            false,
+            trait_kind,
+            sym_info,
+        ) else {
             continue;
         };
         // Trait: same-package is *usually wrong* — the trait is imported from
         // another crate. Apply a negative bonus so the resolver prefers a
         // foreign-crate match (e.g. `serde_core/de/Deserialize#`) over a
         // shadowing local one (e.g. `serde_test_suite/fake_serde/Deserialize#`).
-        // Falls back to the same-package match if no foreign candidate exists.
-        let Some(t_sym) = resolve_by_name(t_name, &by_name, src_pkg, -10, true, trait_kind, sym_info)
-        else {
+        // The imports-first lookup makes this even sharper: if the file says
+        // `use serde::Deserialize`, we go straight to that symbol.
+        let Some(t_sym) = resolve_with_imports(
+            t_name,
+            cur_file,
+            per_file_imports,
+            &by_name,
+            src_pkg,
+            -10,
+            true,
+            trait_kind,
+            sym_info,
+        ) else {
             continue;
         };
         if x_sym == t_sym {
@@ -884,6 +1026,59 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].0, "Inner");
         assert_eq!(got[0].1, vec!["Deserialize"]);
+    }
+
+    #[test]
+    fn resolve_with_imports_prefers_imported_symbol() {
+        use scip::types::SymbolInformation;
+        let imported = "rust-analyzer cargo serde_core 1.0.228 de/Deserialize#";
+        let shadow = "rust-analyzer cargo serde_test_suite 0.0.0 fake_serde/Deserialize#";
+        let si_imported = SymbolInformation {
+            symbol: imported.to_owned(),
+            kind: scip::types::symbol_information::Kind::Trait.into(),
+            display_name: "Deserialize".into(),
+            ..Default::default()
+        };
+        let si_shadow = SymbolInformation {
+            symbol: shadow.to_owned(),
+            kind: scip::types::symbol_information::Kind::Trait.into(),
+            display_name: "Deserialize".into(),
+            ..Default::default()
+        };
+        let sym_info: HashMap<&str, &SymbolInformation> =
+            HashMap::from([(imported, &si_imported), (shadow, &si_shadow)]);
+        let by_name: HashMap<&str, Vec<&str>> =
+            HashMap::from([("Deserialize", vec![imported, shadow])]);
+        let imports: HashMap<(&str, &str), &str> =
+            HashMap::from([(("foo/src/lib.rs", "Deserialize"), imported)]);
+
+        // With the file's import in scope: pick the imported one, full stop.
+        let got = resolve_with_imports(
+            "Deserialize",
+            Some("foo/src/lib.rs"),
+            &imports,
+            &by_name,
+            Some("serde_test_suite"),
+            -10,
+            true,
+            scip::types::symbol_information::Kind::Trait.value(),
+            &sym_info,
+        );
+        assert_eq!(got, Some(imported));
+
+        // Without a file context: fall back to the same-pkg-deprefer heuristic.
+        let got_no_file = resolve_with_imports(
+            "Deserialize",
+            None,
+            &imports,
+            &by_name,
+            Some("serde_test_suite"),
+            -10,
+            true,
+            scip::types::symbol_information::Kind::Trait.value(),
+            &sym_info,
+        );
+        assert_eq!(got_no_file, Some(imported));
     }
 
     #[test]
