@@ -131,7 +131,7 @@ fn build_with(name: &str, indexer: &dyn Indexer) -> Result<FixtureStore> {
             })?
     };
 
-    skipper_scip::ingest(&scip_path, &store, indexer)
+    skipper_scip::ingest_with_root(&scip_path, &store, indexer, Some(&fixture))
         .with_context(|| format!("ingesting SCIP for {name} failed"))?;
 
     Ok(FixtureStore(Mutex::new(store)))

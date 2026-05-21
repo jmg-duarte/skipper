@@ -40,12 +40,20 @@ impl Indexer for StubIndexer {
 }
 
 fn cached_serde_scip() -> PathBuf {
+    workspace_root().join("target/skipper-fixtures/rust-analyzer/serde/index.scip")
+}
+
+fn serde_fixture_root() -> PathBuf {
+    workspace_root().join("tests/fixtures/serde")
+}
+
+fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
         .parent()
         .unwrap()
-        .join("target/skipper-fixtures/rust-analyzer/serde/index.scip")
+        .to_path_buf()
 }
 
 #[test]
@@ -68,7 +76,18 @@ fn serde_impl_edges_synthesized() {
     };
     let _ = std::fs::remove_file(&db_path);
     let store = Store::open(&db_path).unwrap();
-    skipper_scip::ingest(&scip, &store, &StubIndexer).expect("ingest succeeds");
+    let fixture_root = serde_fixture_root();
+    // Pass the serde fixture root so the derive-scan pass can read source
+    // files alongside the cached SCIP and synthesize `#[derive(Trait)]` IMPL
+    // edges. Without this, derive-generated impls are missed (rust-analyzer's
+    // SCIP doesn't visit synthetic impl blocks).
+    let workspace_root = if fixture_root.is_dir() {
+        Some(fixture_root.as_path())
+    } else {
+        None
+    };
+    skipper_scip::ingest_with_root(&scip, &store, &StubIndexer, workspace_root)
+        .expect("ingest succeeds");
 
     let impl_count = store.edge_count_by_kind(KIND_IMPL).unwrap();
     assert!(
@@ -83,9 +102,9 @@ fn serde_impl_edges_synthesized() {
     common::run_expected("serde-reingested", &store, &expected);
 
     // Spot-check: `Visitor` is the trait serde implements by hand the most.
-    // (`Deserialize` itself is largely `#[derive]`-generated and the derive
-    // macro doesn't expand under rust-analyzer's SCIP run, so only the
-    // hand-written impls show up there.)
+    // Hand-written impls come from rust-analyzer's `impl#[X][Visitor]`
+    // descriptors; `Deserialize`/`Serialize` get the bulk of theirs from the
+    // separate derive-attribute scan below.
     let trait_sym = "rust-analyzer cargo serde_core 1.0.228 de/Visitor#";
     let implementors = store.edges_to(trait_sym, KIND_IMPL).unwrap();
     assert!(
@@ -94,18 +113,36 @@ fn serde_impl_edges_synthesized() {
         implementors.len()
     );
 
-    // And sanity-check the `Deserialize` trait is reachable — the
-    // shadowing-package fix means hand-written impls now route to
-    // serde_core's real trait instead of serde_test_suite's fake.
+    // Derive-driven IMPL edges: `synthesize_derive_impl_edges` reads source
+    // files for each SCIP document and emits one edge per
+    // `#[derive(Trait)]`-over-`struct|enum|union` pair. Without this pass we'd
+    // only see hand-written impls (~5 for Deserialize, ~3 for Serialize) since
+    // rust-analyzer's SCIP doesn't traverse derive-macro expansions.
+    //
+    // The current fixture (serde 1.0.228 + test_suite) yields ~218 Deserialize
+    // and ~184 Serialize impls combined; thresholds picked at ≥ 100 each give
+    // ~2× headroom for derive-count drift across serde bumps.
     let deser = store
         .edges_to(
             "rust-analyzer cargo serde_core 1.0.228 de/Deserialize#",
             KIND_IMPL,
         )
         .unwrap();
+    let ser = store
+        .edges_to(
+            "rust-analyzer cargo serde_core 1.0.228 ser/Serialize#",
+            KIND_IMPL,
+        )
+        .unwrap();
     assert!(
-        deser.len() >= 5,
-        "expected ≥ 5 hand-written impls of serde_core's Deserialize trait, got {}",
+        deser.len() >= 100,
+        "expected ≥ 100 IMPL edges to serde_core's Deserialize (hand-written + \
+         derive-synthesized), got {}",
         deser.len()
+    );
+    assert!(
+        ser.len() >= 100,
+        "expected ≥ 100 IMPL edges to serde_core's Serialize, got {}",
+        ser.len()
     );
 }

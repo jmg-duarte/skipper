@@ -82,7 +82,12 @@ fn warm_incremental_reflects_edit() {
         .expect("cold index");
     let cold_elapsed = cold_start.elapsed();
 
-    let cold_store = ingest_into_store(&cold_scip, &indexer, tmp.path().join("cold.db").as_path());
+    let cold_store = ingest_into_store(
+        &cold_scip,
+        &indexer,
+        tmp.path().join("cold.db").as_path(),
+        workspace,
+    );
     assert_node_exists(&cold_store, "original_function");
     assert_node_absent(&cold_store, "renamed_function");
 
@@ -98,7 +103,12 @@ fn warm_incremental_reflects_edit() {
         .expect("warm incremental");
     let warm_elapsed = warm_start.elapsed();
 
-    let warm_store = ingest_into_store(&warm_scip, &indexer, tmp.path().join("warm.db").as_path());
+    let warm_store = ingest_into_store(
+        &warm_scip,
+        &indexer,
+        tmp.path().join("warm.db").as_path(),
+        workspace,
+    );
     assert_node_exists(&warm_store, "renamed_function");
     assert_node_absent(&warm_store, "original_function");
 
@@ -119,10 +129,16 @@ fn warm_incremental_reflects_edit() {
     );
 }
 
-fn ingest_into_store(scip_path: &Path, indexer: &dyn Indexer, db_path: &Path) -> Store {
+fn ingest_into_store(
+    scip_path: &Path,
+    indexer: &dyn Indexer,
+    db_path: &Path,
+    workspace: &Path,
+) -> Store {
     let store = Store::open(db_path).expect("open store");
     store.clear().expect("clear store");
-    skipper_scip::ingest(scip_path, &store, indexer).expect("ingest scip");
+    skipper_scip::ingest_with_root(scip_path, &store, indexer, Some(workspace))
+        .expect("ingest scip");
     store
 }
 

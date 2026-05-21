@@ -17,6 +17,23 @@ const ROLE_DEFINITION: i32 = 1;
 const ROLE_IMPORT: i32 = 2;
 
 pub fn ingest(scip_path: &Path, store: &Store, indexer: &dyn Indexer) -> Result<()> {
+    ingest_with_root(scip_path, store, indexer, None)
+}
+
+/// Same as `ingest`, but also reads source files under `workspace_root` to
+/// synthesize IMPL edges from `#[derive(Trait, …)]` attributes. rust-analyzer's
+/// SCIP emission walks source-file tokens and skips the synthetic impl blocks
+/// derive macros produce, so without this pass `impact_radius` on derive-heavy
+/// traits (e.g. `Serialize`, `Deserialize`) drastically undercounts implementors.
+///
+/// Pass `None` for `workspace_root` when ingesting a synthetic SCIP that has
+/// no on-disk source (the derive scan is a no-op in that case).
+pub fn ingest_with_root(
+    scip_path: &Path,
+    store: &Store,
+    indexer: &dyn Indexer,
+    workspace_root: Option<&Path>,
+) -> Result<()> {
     let bytes = std::fs::read(scip_path)?;
     let index = Index::parse_from_bytes(&bytes)?;
     debug!(
@@ -26,7 +43,7 @@ pub fn ingest(scip_path: &Path, store: &Store, indexer: &dyn Indexer) -> Result<
     );
 
     store.execute_batch("BEGIN")?;
-    let result = ingest_index(&index, store, indexer.name());
+    let result = ingest_index(&index, store, indexer.name(), workspace_root);
     if result.is_err() {
         let _ = store.execute_batch("ROLLBACK");
     } else {
@@ -35,7 +52,12 @@ pub fn ingest(scip_path: &Path, store: &Store, indexer: &dyn Indexer) -> Result<
     result
 }
 
-fn ingest_index(index: &Index, store: &Store, indexer: &str) -> Result<()> {
+fn ingest_index(
+    index: &Index,
+    store: &Store,
+    indexer: &str,
+    workspace_root: Option<&Path>,
+) -> Result<()> {
     // Build symbol → SymbolInformation lookup (doc-local overrides external)
     let mut sym_info: HashMap<&str, &SymbolInformation> =
         HashMap::with_capacity(index.external_symbols.len() + 1024);
@@ -158,7 +180,124 @@ fn ingest_index(index: &Index, store: &Store, indexer: &str) -> Result<()> {
     }
 
     synthesize_impl_edges(&sym_info, store)?;
+    if let Some(root) = workspace_root {
+        synthesize_derive_impl_edges(index, &sym_info, root, store)?;
+    }
 
+    Ok(())
+}
+
+/// Scan each document's source file for `#[derive(Trait, …)]` over
+/// `struct|enum|union` items and emit one `KIND_IMPL` edge per (type, trait)
+/// pair. Necessary because rust-analyzer's SCIP walks source tokens and
+/// doesn't visit the synthetic impl blocks produced by `derive` macros, so
+/// these edges are otherwise lost.
+///
+/// Type resolution is exact: the type must be defined in the same file as
+/// the derive site (the derive lives directly above its target). Trait
+/// resolution reuses `resolve_by_name` with the same "prefer cross-crate
+/// trait, depreferred same-pkg" heuristic as `synthesize_impl_edges`.
+fn synthesize_derive_impl_edges(
+    index: &Index,
+    sym_info: &HashMap<&str, &SymbolInformation>,
+    workspace_root: &Path,
+    store: &Store,
+) -> Result<()> {
+    // (file, display_name) → defining symbol. Built from definition
+    // occurrences so we can pin "the type X being derived on" to the
+    // symbol defined in this exact file.
+    let mut by_file_name: HashMap<(&str, &str), &str> = HashMap::new();
+    for doc in &index.documents {
+        for occ in &doc.occurrences {
+            if occ.symbol.is_empty() || (occ.symbol_roles & ROLE_DEFINITION) == 0 {
+                continue;
+            }
+            if occ.symbol.starts_with("local ") {
+                continue;
+            }
+            let Some(si) = sym_info.get(occ.symbol.as_str()) else {
+                continue;
+            };
+            let name = si.display_name.as_str();
+            if name.is_empty() {
+                continue;
+            }
+            by_file_name
+                .entry((doc.relative_path.as_str(), name))
+                .or_insert(occ.symbol.as_str());
+        }
+    }
+
+    // Name → candidate symbols, for trait resolution (mirrors the map built
+    // in `synthesize_impl_edges`).
+    let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (sym, si) in sym_info {
+        let n = si.display_name.as_str();
+        if !n.is_empty() && !sym.starts_with("local ") {
+            by_name.entry(n).or_default().push(sym);
+        }
+    }
+
+    let trait_kind = scip::types::symbol_information::Kind::Trait.value();
+    let mut emitted = 0usize;
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+
+    for doc in &index.documents {
+        let abs = workspace_root.join(&doc.relative_path);
+        let src = match std::fs::read_to_string(&abs) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let derives = scan_derives(&src);
+        if derives.is_empty() {
+            continue;
+        }
+
+        // Same-package context: pull from any def symbol in this document.
+        let src_pkg = doc
+            .occurrences
+            .iter()
+            .find(|o| !o.symbol.is_empty() && (o.symbol_roles & ROLE_DEFINITION) != 0)
+            .and_then(|o| pkg_of(o.symbol.as_str()));
+
+        for (type_name, traits) in derives {
+            let Some(&type_sym) =
+                by_file_name.get(&(doc.relative_path.as_str(), type_name.as_str()))
+            else {
+                continue;
+            };
+            for trait_name in &traits {
+                let Some(trait_sym) = resolve_by_name(
+                    trait_name,
+                    &by_name,
+                    src_pkg,
+                    -10,
+                    true,
+                    trait_kind,
+                    sym_info,
+                ) else {
+                    continue;
+                };
+                if type_sym == trait_sym {
+                    continue;
+                }
+                let key = (type_sym.to_owned(), trait_sym.to_owned());
+                if !seen.insert(key) {
+                    continue;
+                }
+                store.upsert_edge(&Edge {
+                    src: type_sym.to_owned(),
+                    dst: trait_sym.to_owned(),
+                    kind: KIND_IMPL,
+                    file: None,
+                    line: None,
+                })?;
+                emitted += 1;
+            }
+        }
+    }
+
+    debug!(derive_impl_edges = emitted, "synthesized derive impl edges");
     Ok(())
 }
 
@@ -416,6 +555,274 @@ fn parse_range(range: &[i32]) -> (i32, i32, i32, i32) {
     }
 }
 
+/// Scan Rust source for `#[derive(Trait1, Trait2, …)]` attributes attached
+/// to `struct`, `enum`, or `union` items. Returns one entry per type that
+/// has at least one derive, with the simple identifier of each derived
+/// trait (last path segment).
+///
+/// Intentionally minimal: handles
+///   - multi-line `#[derive(...)]`,
+///   - `#[derive(::path::To::Trait)]` (last segment wins),
+///   - chained attributes between the derive and the item (`#[serde(...)]`,
+///     doc-comments, etc.),
+///   - `pub`, `pub(crate)`, `pub(in path)` modifiers,
+///   - line comments and block comments.
+///
+/// Intentionally skipped:
+///   - `#[cfg_attr(predicate, derive(...))]` — without evaluating the cfg
+///     predicate we'd emit edges that don't exist in the chosen build, which
+///     is worse than emitting none.
+///   - Raw string literals containing `#[` (very rare in attribute zones).
+///   - Macro invocations that expand to derives — not detectable from source.
+fn scan_derives(src: &str) -> Vec<(String, Vec<String>)> {
+    let stripped = strip_rust_comments(src);
+    let bytes = stripped.as_bytes();
+    let n = bytes.len();
+    let mut out = Vec::new();
+    let mut pending: Vec<String> = Vec::new();
+    let mut i = 0usize;
+
+    while i < n {
+        // Whitespace doesn't change pending state.
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+
+        // Attribute `#[...]` or `#![...]`.
+        if bytes[i] == b'#' && i + 1 < n && (bytes[i + 1] == b'[' || bytes[i + 1] == b'!') {
+            let body_start = if bytes[i + 1] == b'!' {
+                if i + 2 >= n || bytes[i + 2] != b'[' {
+                    pending.clear();
+                    i += 1;
+                    continue;
+                }
+                i + 3
+            } else {
+                i + 2
+            };
+            let Some(close) = find_matching(bytes, body_start - 1, b'[', b']') else {
+                break;
+            };
+            let body = &stripped[body_start..close];
+            if let Some(traits) = parse_derive_body(body) {
+                pending.extend(traits);
+            }
+            // Non-derive attributes (including `#[cfg_attr(...)]`) are
+            // transparent — they may stack with a derive over the same item.
+            i = close + 1;
+            continue;
+        }
+
+        // Modifier `pub`, optionally followed by `(...)`.
+        if matches_keyword(bytes, i, "pub") {
+            i += 3;
+            while i < n && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < n && bytes[i] == b'(' {
+                let Some(close) = find_matching(bytes, i, b'(', b')') else {
+                    break;
+                };
+                i = close + 1;
+            }
+            continue;
+        }
+
+        // Type def: `struct|enum|union NAME`.
+        if let Some(kw_len) = type_keyword(bytes, i) {
+            i += kw_len;
+            while i < n && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let name_start = i;
+            while i < n && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            if i > name_start && !pending.is_empty() {
+                let name = stripped[name_start..i].to_owned();
+                out.push((name, std::mem::take(&mut pending)));
+            }
+            pending.clear();
+            continue;
+        }
+
+        // Anything else (an `impl`, `fn`, `use`, identifier mid-expression,
+        // a stray punctuation, etc.) breaks the attribute zone. Reset and
+        // skip past whatever this is — advance to the next whitespace so we
+        // don't get stuck mid-token.
+        pending.clear();
+        while i < n && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn parse_derive_body(body: &str) -> Option<Vec<String>> {
+    // The attribute body looks like `derive(Foo, ::path::Bar)`. We tolerate
+    // surrounding whitespace and a leading `derive` keyword followed by `(`.
+    let body = body.trim();
+    let after = body.strip_prefix("derive")?.trim_start();
+    let inner = after.strip_prefix('(')?.strip_suffix(')')?;
+    let mut traits = Vec::new();
+    for raw in inner.split(',') {
+        let s = raw.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let last = s.rsplit("::").next().unwrap_or(s).trim();
+        // Strip any trailing generic args, just in case (unusual in derives).
+        let cutoff = last.find(['<', ' ']).unwrap_or(last.len());
+        let name = &last[..cutoff];
+        if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            traits.push(name.to_owned());
+        }
+    }
+    if traits.is_empty() { None } else { Some(traits) }
+}
+
+fn matches_keyword(bytes: &[u8], i: usize, kw: &str) -> bool {
+    let end = i + kw.len();
+    if end > bytes.len() {
+        return false;
+    }
+    if &bytes[i..end] != kw.as_bytes() {
+        return false;
+    }
+    // Must not be part of a larger identifier.
+    let prev_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+    let next_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+    prev_ok && next_ok
+}
+
+fn type_keyword(bytes: &[u8], i: usize) -> Option<usize> {
+    for kw in ["struct", "enum", "union"] {
+        if matches_keyword(bytes, i, kw) {
+            return Some(kw.len());
+        }
+    }
+    None
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Find the byte position of the closing bracket that matches the opening
+/// bracket at `open_pos`. Tracks nesting; ignores brackets inside string
+/// or char literals.
+fn find_matching(bytes: &[u8], open_pos: usize, open: u8, close: u8) -> Option<usize> {
+    let n = bytes.len();
+    let mut depth = 1i32;
+    let mut i = open_pos + 1;
+    while i < n {
+        let b = bytes[i];
+        // Skip over string literals to avoid balancing brackets inside.
+        if b == b'"' {
+            i += 1;
+            while i < n && bytes[i] != b'"' {
+                if bytes[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            // Could be a lifetime (e.g. 'a) or a char literal ('x' or '\n'),
+            // not always closed. Advance past the next char-like span. If the
+            // 4th-or-so char is a `'`, it's a char literal; otherwise drop.
+            let start = i;
+            i += 1;
+            if i < n && bytes[i] == b'\\' && i + 1 < n {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            if i < n && bytes[i] == b'\'' {
+                i += 1;
+            } else {
+                // Treat as lifetime: rewind and skip the leading apostrophe only.
+                i = start + 1;
+            }
+            continue;
+        }
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Replace Rust comments with spaces, preserving byte offsets. Handles line
+/// comments (`// ... \n`), block comments (`/* ... */`, non-nested), and
+/// leaves string/char literals untouched.
+fn strip_rust_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        let b = bytes[i];
+        // String literal: copy through as-is.
+        if b == b'"' {
+            out.push(b);
+            i += 1;
+            while i < n {
+                let c = bytes[i];
+                out.push(c);
+                if c == b'\\' && i + 1 < n {
+                    out.push(bytes[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                if c == b'"' {
+                    break;
+                }
+            }
+            continue;
+        }
+        // Line comment.
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            while i < n && bytes[i] != b'\n' {
+                out.push(b' ');
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment (non-nested for simplicity; nesting is legal but rare).
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            out.push(b' ');
+            out.push(b' ');
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
+                i += 1;
+            }
+            // Consume the closing `*/`.
+            if i + 1 < n {
+                out.push(b' ');
+                out.push(b' ');
+                i += 2;
+            }
+            continue;
+        }
+        out.push(b);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| src.to_owned())
+}
+
 fn symbol_short_name(symbol: &str) -> &str {
     let desc = symbol.split_whitespace().last().unwrap_or(symbol);
     let after_sep = desc
@@ -510,6 +917,133 @@ mod tests {
         assert_eq!(normalize_descriptor("`&Foo`"), "Foo");
         // Macro-like descriptors strip at `!`.
         assert_eq!(normalize_descriptor("vec!"), "vec");
+    }
+
+    #[test]
+    fn scan_derives_simple() {
+        let src = r#"
+            #[derive(Deserialize, Serialize)]
+            pub struct Foo { x: u32 }
+        "#;
+        let got = scan_derives(src);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "Foo");
+        assert_eq!(got[0].1, vec!["Deserialize", "Serialize"]);
+    }
+
+    #[test]
+    fn scan_derives_multiline_attrs() {
+        let src = r#"
+            // doc comment
+            /// outer doc
+            #[derive(
+                Debug,
+                Clone,
+                ::serde::Deserialize,
+            )]
+            #[serde(rename_all = "kebab-case")]
+            pub(crate) enum Color { Red, Green, Blue }
+        "#;
+        let got = scan_derives(src);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "Color");
+        assert_eq!(got[0].1, vec!["Debug", "Clone", "Deserialize"]);
+    }
+
+    #[test]
+    fn scan_derives_skips_cfg_attr() {
+        // We deliberately don't expand cfg_attr in v1 (would emit edges that
+        // don't exist for the chosen feature set).
+        let src = r#"
+            #[cfg_attr(feature = "x", derive(Deserialize))]
+            struct A;
+        "#;
+        let got = scan_derives(src);
+        assert!(got.is_empty(), "got {got:?}");
+    }
+
+    #[test]
+    fn scan_derives_resets_on_unrelated_item() {
+        let src = r#"
+            #[derive(Foo)]
+            fn not_a_type() {}
+            #[derive(Bar)]
+            struct Real;
+        "#;
+        let got = scan_derives(src);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "Real");
+        assert_eq!(got[0].1, vec!["Bar"]);
+    }
+
+    #[test]
+    fn scan_derives_handles_multiple_items() {
+        let src = r#"
+            #[derive(A)] struct One;
+            #[derive(B, C)] enum Two { X }
+            #[derive(D)] union Three { a: u32 }
+        "#;
+        let got = scan_derives(src);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0], ("One".to_string(), vec!["A".to_string()]));
+        assert_eq!(
+            got[1],
+            ("Two".to_string(), vec!["B".to_string(), "C".to_string()])
+        );
+        assert_eq!(got[2], ("Three".to_string(), vec!["D".to_string()]));
+    }
+
+    #[test]
+    fn scan_derives_ignores_attrs_inside_strings() {
+        // r##"..."## so the inner `"#` of the embedded snippet doesn't end
+        // the raw string.
+        let src = r##"
+            const S: &str = "#[derive(Fake)] struct NotReal";
+            #[derive(Real)]
+            struct R;
+        "##;
+        let got = scan_derives(src);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "R");
+        assert_eq!(got[0].1, vec!["Real"]);
+    }
+
+    #[test]
+    fn scan_derives_block_comments() {
+        let src = r#"
+            /* block /* not nested handled */
+            #[derive(Hidden)] struct H;
+            */
+            #[derive(Visible)]
+            struct V;
+        "#;
+        let got = scan_derives(src);
+        // Non-nested block comment: the inner `*/` ends the block. So the
+        // first `#[derive(Hidden)] struct H;` IS exposed. Just check Visible
+        // is captured — Hidden is collateral and acceptable.
+        assert!(
+            got.iter().any(|(name, _)| name == "V"),
+            "expected to find V, got {got:?}"
+        );
+    }
+
+    #[test]
+    fn parse_derive_body_strips_paths() {
+        assert_eq!(
+            parse_derive_body("derive(Foo, ::serde::Deserialize, crate::Bar)"),
+            Some(vec![
+                "Foo".to_string(),
+                "Deserialize".to_string(),
+                "Bar".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn parse_derive_body_rejects_non_derive() {
+        assert_eq!(parse_derive_body("serde(rename = \"x\")"), None);
+        assert_eq!(parse_derive_body("derive()"), None);
+        assert_eq!(parse_derive_body("derive"), None);
     }
 
     #[test]

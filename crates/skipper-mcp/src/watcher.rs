@@ -191,7 +191,7 @@ async fn sync_once(
 
     let staging =
         Store::open_staging(db_path).context("opening staging DB")?;
-    skipper_scip::ingest(&scip_path, &staging, indexer)
+    skipper_scip::ingest_with_root(&scip_path, &staging, indexer, Some(workspace))
         .context("ingesting SCIP into staging DB")?;
     let nodes = staging.node_count().unwrap_or(0);
     let edges = staging.edge_count().unwrap_or(0);

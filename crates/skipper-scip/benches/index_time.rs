@@ -62,6 +62,7 @@ fn bench_ingest(c: &mut Criterion) {
     for fixture in ["serde", "ripgrep", "tokio"] {
         let scip = cached_scip(fixture, indexer.name());
         let scip_bytes = std::fs::metadata(&scip).unwrap().len();
+        let fixture_root = common::fixture_path(fixture);
         group.throughput(criterion::Throughput::Bytes(scip_bytes));
         group.bench_with_input(
             BenchmarkId::from_parameter(fixture),
@@ -74,10 +75,11 @@ fn bench_ingest(c: &mut Criterion) {
                         (tmp, store)
                     },
                     |(_tmp, store)| {
-                        skipper_scip::ingest(
+                        skipper_scip::ingest_with_root(
                             black_box(scip_path),
                             black_box(&store),
                             black_box(&*indexer),
+                            black_box(Some(fixture_root.as_path())),
                         )
                         .unwrap();
                     },

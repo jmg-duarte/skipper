@@ -22,10 +22,13 @@ Phases were renumbered when the ra_ap_* split was inserted ahead of impact/conte
 | 6 — Warm incremental ra_ap_* sync | ✅ done |
 | 7 — Impact + context tools | ✅ done |
 | 8 — Latency benchmarks | ✅ done |
+| 9 — Derive-driven IMPL edges | ✅ done |
 
 Phase 7 landed: `Store::impact_radius` does reverse BFS over CALL + IMPL edges; `Store::build_context` runs FTS5 + 1-hop expansion + ranked source snippets; two new MCP tools `skipper_impact` and `skipper_context` are wired up. Impl edges are synthesized from the `impl#[X][T]` descriptor in rust-analyzer's SCIP symbols (since `is_implementation` rows are never emitted) — `crates/skipper-scip/src/lib.rs::synthesize_impl_edges`. Across the fixtures: 168 (ripgrep) / 182 (serde) / 262 (tokio) IMPL edges synthesized. Workspace root is persisted to `meta.workspace_root` during sync so `build_context` can resolve snippet paths even without `--watch`. Acceptance: `tokio.toml` asserts impact(`tokio::spawn`, depth=2) ≥ 50 symbols; `serde.toml` asserts impact(`Visitor#`, depth=1) ≥ 20 implementors (the previously-blocked trait-impl assertion); `ripgrep.toml` asserts `build_context("WalkBuilder")` returns markdown containing the seed and its source path.
 
 Phase 8 landed: criterion benches under `crates/skipper-scip/benches/` for the query side (`store_queries.rs`) and the ingest pipeline (`index_time.rs`), plus hand-driven full-index walltimes in `BENCHMARKS.md` at the repo root. The headline numbers (Apple aarch64 / 10 cores): full `skipper index tokio` 20.8 s cold (target < 30 s); `impact_radius(tokio::spawn, depth=3)` 36 ms median (target < 1 s); `callers(tokio::spawn, depth=3)` 35 ms median (target < 200 ms); `search` and `node` low-µs across all fixtures. Every Phase 8 target is met by ≥ 5× headroom. Benches reuse `tests/common/mod.rs` via `#[path = ...]` so the existing fixture-cache helper keeps a single source of truth for fixture wiring.
+
+Phase 9 landed: derive-driven IMPL edges. rust-analyzer's SCIP traversal walks source-file tokens, so `#[derive(Trait)]`-generated impl blocks (which are synthetic, not on disk) never produced `impl#[X][Trait]` symbols — `impact_radius` on `Serialize`/`Deserialize` undercounted by 90%+. The new `synthesize_derive_impl_edges` pass in `crates/skipper-scip/src/lib.rs` reads each SCIP document's source file via `workspace_root.join(doc.relative_path)`, runs a tiny in-tree scanner over `#[derive(…)]` attributes attached to `struct|enum|union` items, and emits one IMPL edge per (type, trait) pair. Type resolution is exact (the derive lives directly above its target, so we pin to a `(file, display_name)` map); trait resolution reuses the existing `resolve_by_name` heuristic. `ingest` gained a public `ingest_with_root` variant; production callers (`skipper-cli`, `skipper-mcp`'s watcher) pass `Some(workspace)`, synthetic SCIP tests pass `None`. The serde fixture jumped from 182 → 577 IMPL edges; new `impact` assertions in `tests/fixtures/expected/serde.toml` enforce ≥100 implementors each for `Deserialize#` and `Serialize#` (observed: 218 / 184). v1 deliberately skips `#[cfg_attr(predicate, derive(…))]` because emitting edges that don't exist in the chosen feature set is worse than emitting none.
 
 **Fixture dev workflow.** The `tests/common` helper now reuses a cached `target/skipper-fixtures/<indexer>/<fixture>/index.scip` if one exists, so iterating on ingest code only costs a sub-second re-ingest. Drop just the `skipper.db` files to pick up ingest changes; pass `SKIPPER_FIXTURE_REFRESH=1` to force rust-analyzer to regenerate the SCIP itself.
 
@@ -33,8 +36,8 @@ Phase 8 landed: criterion benches under `crates/skipper-scip/benches/` for the q
 
 Defects / known limitations the gates caught. Don't let them rot — address before or during the phase that depends on them.
 
-- **Impl-edge resolution is name-based and approximate.** For a `impl#[X][T]` block we look up T by display name; same-package matches are *depreferred* (−10) so that e.g. impls in `serde_test_suite` route to `serde_core::Deserialize#` instead of the local `fake_serde::Deserialize#`. This still loses precision when two crates expose unrelated traits with the same simple name; we'd need import-scope analysis to disambiguate, which SCIP doesn't carry. Acceptable for v1; revisit if user reports surprising impact_radius results.
-- **#[derive] impls don't appear as IMPL edges.** rust-analyzer's SCIP run doesn't expand derive macros, so `#[derive(Deserialize)]` doesn't surface as an `impl#[Foo][Deserialize]…` block. Only hand-written impls become edges. impact_radius on a derive-heavy trait will undercount implementors. Defer until we have proc-macro expansion in the in-process indexer.
+- **Impl-edge resolution is name-based and approximate.** For a `impl#[X][T]` block (hand-written) and for `#[derive(T)]`-over-`struct X` (derive-synthesized) we look up T by display name; same-package matches are *depreferred* (−10) so that e.g. impls in `serde_test_suite` route to `serde_core::Deserialize#` instead of the local `fake_serde::Deserialize#`. This still loses precision when two crates expose unrelated traits with the same simple name; we'd need import-scope analysis to disambiguate, which SCIP doesn't carry. Acceptable for v1; revisit if a user reports surprising impact_radius results.
+- **`#[cfg_attr(predicate, derive(...))]` is skipped.** The derive-attribute scan deliberately ignores conditional derives because emitting edges for traits whose cfg predicate evaluates to false (in the current feature set) is worse than emitting none. Users who care about a specific feature set can pass `SKIPPER_CARGO_FEATURES`; lifting cfg_attr would require evaluating the predicate against the selected features, which we don't do today.
 - **Macro-expansion attribution gap.** `#[tokio::main]` callers of `tokio::spawn` route through expanded async blocks (kind=Local), not back to source-level `main()`. Currently `tokio.toml` asserts call-edge volume instead. May be a rust-analyzer SCIP limitation; revisit with smaller hand-written cases when convenient.
 - **No runtime auto-fallback when in-proc fails.** If `load_workspace_at` errors at runtime, we surface the error rather than falling through to the binary indexer. Rare in practice (toolchain drift, OOM); revisit if it bites.
 - **Warm incremental can't pick up new files outside existing source roots.** `Vfs::set_file_contents` auto-allocates a `FileId` for unseen paths, but rust-analyzer's source-root partition is set once during `load_workspace_at` and not re-derived on incremental sync. New `.rs` files inside an existing crate's `src/` directory work (they fall under the crate's source root), but a file that would create a new crate or move outside any source root would be silently dropped on the warm path. Falls back to cold load when `Cargo.toml`/`Cargo.lock` change; revisit if users hit the in-between case.
@@ -162,6 +165,32 @@ A single static binary that:
 - Full index on `tokio`: < 30 s on a warm cache.
 
 **Layer 3 (agent-behavior) is explicitly post-v1.** Sketch the harness using `claude -p "<question>" --output-format stream-json` parsing tool-call events, but do not gate v1 on it.
+
+---
+
+## Phase 9 — Derive-driven IMPL edges
+
+**Goal:** Make `impact_radius` on derive-heavy traits (`Serialize`, `Deserialize`, etc.) match user intuition. rust-analyzer's SCIP walker visits source-file tokens, so it never emits `impl#[X][T]` for `#[derive(T)] struct X` — the impl block is synthesized, not on disk. Before this phase, serde's `impact_radius(Deserialize#, depth=1)` returned ~5 implementors (hand-written only) against a fixture with ~400 derive sites.
+
+**Build:**
+
+- New `synthesize_derive_impl_edges` in `crates/skipper-scip/src/lib.rs`. Iterates `Index::documents`, reads each source file at `workspace_root.join(doc.relative_path)`, runs `scan_derives()` (a small in-tree tokenizer-ish scanner), and emits one `KIND_IMPL` edge per (type, trait) pair.
+- `scan_derives` handles multi-line `#[derive(...)]`, `::path::To::Trait` last-segment extraction, stacked attributes between the derive and the type, `pub`/`pub(crate)` modifiers, line and block comments, and string-literal-safe `#[` matching. Skips `#[cfg_attr(...)]` (no cfg predicate evaluation in v1).
+- Type resolution is exact: a `(file, display_name) → defining symbol` map, built from definition occurrences in the SCIP, pins each derive's receiver to the symbol defined in that exact file. Trait resolution reuses the existing `resolve_by_name` (with the same "deprefer same-package" heuristic that fixed the `serde_test_suite::fake_serde::Deserialize` shadowing in Phase 7).
+- New public `ingest_with_root(scip_path, store, indexer, workspace_root: Option<&Path>)`. The old `ingest(...)` keeps its 3-arg signature and delegates with `None` so callers that don't have a workspace (purely synthetic test SCIPs) stay terse. Production callers (`skipper-cli`, `skipper-mcp::watcher`) pass `Some(workspace)`.
+
+**Acceptance:**
+
+- 8 new unit tests for the scanner (simple, multi-line, `cfg_attr` skip, item-reset, multiple items, in-string `#[derive]`, block comments, path stripping).
+- `tests/impl_edges.rs` asserts ≥ 100 IMPL edges into each of `serde_core::Deserialize#` and `serde_core::Serialize#`. Pre-Phase-9 baseline was ~5 / ~3.
+- `tests/fixtures/expected/serde.toml` adds two `[[impact]]` assertions (`Deserialize#` and `Serialize#`, depth=1, min_count=100). The fixture's `[[impact]] Visitor#` assertion remains the regression check for hand-written impls.
+- Observed serde fixture: 182 → 577 total IMPL edges (3.2×); Deserialize 218, Serialize 184.
+
+**Out of scope:**
+
+- Evaluating `#[cfg_attr(predicate, derive(…))]` against the active feature set.
+- Macro-expanded derive sites (e.g. `define_my_struct!(…)` that expands to `#[derive(…)] struct …`).
+- Per-method IMPL edges from inside a derive (we only emit the type-level IMPL).
 
 ---
 

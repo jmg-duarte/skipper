@@ -65,3 +65,21 @@ depth = 2
 symbol = "rust-analyzer cargo serde_core 1.0.228 de/Visitor#"
 depth = 1
 min_count = 20
+
+# Derive-driven IMPL edges: rust-analyzer's SCIP emission skips derive-macro
+# expansions, so for years `impact_radius` against `Deserialize`/`Serialize`
+# only surfaced the handful of hand-written impls in `serde_core`. The
+# `synthesize_derive_impl_edges` pass reads each document's source file and
+# emits one IMPL edge per `#[derive(Trait)]`-over-`struct|enum|union` pair —
+# closing this gap. The fixture currently yields ~218 / ~184 implementors,
+# but threshold is set well below to absorb derive-count drift across
+# upstream serde version bumps.
+[[impact]]
+symbol = "rust-analyzer cargo serde_core 1.0.228 de/Deserialize#"
+depth = 1
+min_count = 100
+
+[[impact]]
+symbol = "rust-analyzer cargo serde_core 1.0.228 ser/Serialize#"
+depth = 1
+min_count = 100
