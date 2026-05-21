@@ -557,270 +557,116 @@ fn parse_range(range: &[i32]) -> (i32, i32, i32, i32) {
 
 /// Scan Rust source for `#[derive(Trait1, Trait2, …)]` attributes attached
 /// to `struct`, `enum`, or `union` items. Returns one entry per type that
-/// has at least one derive, with the simple identifier of each derived
-/// trait (last path segment).
+/// has at least one derive, with the simple identifier (last path segment)
+/// of each derived trait.
 ///
-/// Intentionally minimal: handles
-///   - multi-line `#[derive(...)]`,
-///   - `#[derive(::path::To::Trait)]` (last segment wins),
-///   - chained attributes between the derive and the item (`#[serde(...)]`,
-///     doc-comments, etc.),
-///   - `pub`, `pub(crate)`, `pub(in path)` modifiers,
-///   - line comments and block comments.
+/// Uses `syn::parse_file` for a real AST walk, which correctly handles
+/// every Rust corner the hand-rolled scanner couldn't — raw strings, nested
+/// block comments, complex attribute syntax, types defined inside function
+/// bodies or `impl` blocks — and matches whatever the compiler accepts.
 ///
-/// Intentionally skipped:
-///   - `#[cfg_attr(predicate, derive(...))]` — without evaluating the cfg
-///     predicate we'd emit edges that don't exist in the chosen build, which
-///     is worse than emitting none.
-///   - Raw string literals containing `#[` (very rare in attribute zones).
-///   - Macro invocations that expand to derives — not detectable from source.
+/// On a parse error (incomplete file, syntactically broken source, etc.)
+/// returns an empty list rather than panicking. The ingest pipeline treats
+/// the absence of derive edges as silent degradation; SCIP from
+/// rust-analyzer is built against parseable code in practice.
+///
+/// Intentionally skipped at this layer:
+///   - `#[cfg_attr(predicate, derive(...))]` — predicate evaluation lives
+///     in a later phase (follow-up #2). We expose the cfg_attr case
+///     separately so callers can decide.
+///   - Macro invocations that expand to derives — not visible without
+///     expanding the macro itself.
 fn scan_derives(src: &str) -> Vec<(String, Vec<String>)> {
-    let stripped = strip_rust_comments(src);
-    let bytes = stripped.as_bytes();
-    let n = bytes.len();
+    let Ok(file) = syn::parse_file(src) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
-    let mut pending: Vec<String> = Vec::new();
-    let mut i = 0usize;
-
-    while i < n {
-        // Whitespace doesn't change pending state.
-        if bytes[i].is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-
-        // Attribute `#[...]` or `#![...]`.
-        if bytes[i] == b'#' && i + 1 < n && (bytes[i + 1] == b'[' || bytes[i + 1] == b'!') {
-            let body_start = if bytes[i + 1] == b'!' {
-                if i + 2 >= n || bytes[i + 2] != b'[' {
-                    pending.clear();
-                    i += 1;
-                    continue;
-                }
-                i + 3
-            } else {
-                i + 2
-            };
-            let Some(close) = find_matching(bytes, body_start - 1, b'[', b']') else {
-                break;
-            };
-            let body = &stripped[body_start..close];
-            if let Some(traits) = parse_derive_body(body) {
-                pending.extend(traits);
-            }
-            // Non-derive attributes (including `#[cfg_attr(...)]`) are
-            // transparent — they may stack with a derive over the same item.
-            i = close + 1;
-            continue;
-        }
-
-        // Modifier `pub`, optionally followed by `(...)`.
-        if matches_keyword(bytes, i, "pub") {
-            i += 3;
-            while i < n && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < n && bytes[i] == b'(' {
-                let Some(close) = find_matching(bytes, i, b'(', b')') else {
-                    break;
-                };
-                i = close + 1;
-            }
-            continue;
-        }
-
-        // Type def: `struct|enum|union NAME`.
-        if let Some(kw_len) = type_keyword(bytes, i) {
-            i += kw_len;
-            while i < n && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            let name_start = i;
-            while i < n && is_ident_byte(bytes[i]) {
-                i += 1;
-            }
-            if i > name_start && !pending.is_empty() {
-                let name = stripped[name_start..i].to_owned();
-                out.push((name, std::mem::take(&mut pending)));
-            }
-            pending.clear();
-            continue;
-        }
-
-        // Anything else (an `impl`, `fn`, `use`, identifier mid-expression,
-        // a stray punctuation, etc.) breaks the attribute zone. Reset and
-        // skip past whatever this is — advance to the next whitespace so we
-        // don't get stuck mid-token.
-        pending.clear();
-        while i < n && !bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-    }
+    visit_items(&file.items, &mut out);
     out
 }
 
-fn parse_derive_body(body: &str) -> Option<Vec<String>> {
-    // The attribute body looks like `derive(Foo, ::path::Bar)`. We tolerate
-    // surrounding whitespace and a leading `derive` keyword followed by `(`.
-    let body = body.trim();
-    let after = body.strip_prefix("derive")?.trim_start();
-    let inner = after.strip_prefix('(')?.strip_suffix(')')?;
+/// Recursively walk `syn::Item`s, collecting (`type_name`, derived-trait names)
+/// for every `struct`, `enum`, or `union`. Recurses into `mod` bodies,
+/// `fn` bodies (`Stmt::Item`), and `impl` blocks (`ImplItem::Type` is not a
+/// derive target but other items may live inside).
+///
+/// Splitting this from `scan_derives` keeps the recursion explicit and lets
+/// tests target nested-item handling directly.
+fn visit_items(items: &[syn::Item], out: &mut Vec<(String, Vec<String>)>) {
+    for item in items {
+        match item {
+            syn::Item::Struct(s) => push_if_derives(&s.ident.to_string(), &s.attrs, out),
+            syn::Item::Enum(e) => push_if_derives(&e.ident.to_string(), &e.attrs, out),
+            syn::Item::Union(u) => push_if_derives(&u.ident.to_string(), &u.attrs, out),
+            syn::Item::Mod(m) => {
+                if let Some((_, items)) = &m.content {
+                    visit_items(items, out);
+                }
+            }
+            syn::Item::Fn(f) => visit_block_items(&f.block, out),
+            syn::Item::Impl(i) => {
+                // `impl` blocks can host nested types via `const`/`fn` etc.,
+                // and consts/fns inside an impl can hold further items.
+                for ii in &i.items {
+                    if let syn::ImplItem::Fn(fun) = ii {
+                        visit_block_items(&fun.block, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Walk a `syn::Block`, descending into any `Stmt::Item` so that
+/// `struct Foo;` defined inside a function body still produces derive
+/// edges. (Common in serde's `test_suite/`, which puts type definitions
+/// alongside the tests that use them.)
+fn visit_block_items(block: &syn::Block, out: &mut Vec<(String, Vec<String>)>) {
+    for stmt in &block.stmts {
+        if let syn::Stmt::Item(item) = stmt {
+            visit_items(std::slice::from_ref(item), out);
+        }
+    }
+}
+
+/// If `attrs` contain any `#[derive(...)]`, push `(type_name, trait_names)`
+/// into `out`. Trait names are the last path segment of each entry
+/// (`::serde::Deserialize` → `Deserialize`) to match the way SCIP symbol
+/// names get resolved later.
+///
+/// Note: skips `#[cfg_attr(predicate, derive(...))]` — that's a deliberate
+/// v1 cut, see `scan_derives` doc.
+fn push_if_derives(
+    name: &str,
+    attrs: &[syn::Attribute],
+    out: &mut Vec<(String, Vec<String>)>,
+) {
     let mut traits = Vec::new();
-    for raw in inner.split(',') {
-        let s = raw.trim();
-        if s.is_empty() {
-            continue;
-        }
-        let last = s.rsplit("::").next().unwrap_or(s).trim();
-        // Strip any trailing generic args, just in case (unusual in derives).
-        let cutoff = last.find(['<', ' ']).unwrap_or(last.len());
-        let name = &last[..cutoff];
-        if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            traits.push(name.to_owned());
+    for attr in attrs {
+        if attr.path().is_ident("derive") {
+            collect_derive_paths(attr, &mut traits);
         }
     }
-    if traits.is_empty() { None } else { Some(traits) }
+    if !traits.is_empty() {
+        out.push((name.to_owned(), traits));
+    }
 }
 
-fn matches_keyword(bytes: &[u8], i: usize, kw: &str) -> bool {
-    let end = i + kw.len();
-    if end > bytes.len() {
-        return false;
-    }
-    if &bytes[i..end] != kw.as_bytes() {
-        return false;
-    }
-    // Must not be part of a larger identifier.
-    let prev_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
-    let next_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
-    prev_ok && next_ok
-}
-
-fn type_keyword(bytes: &[u8], i: usize) -> Option<usize> {
-    for kw in ["struct", "enum", "union"] {
-        if matches_keyword(bytes, i, kw) {
-            return Some(kw.len());
+/// Append each trait path inside `#[derive(A, B::C, ...)]` to `traits`,
+/// keeping only the last segment (the trait's simple name).
+///
+/// `syn`'s `parse_nested_meta` parses the comma-separated paths inside the
+/// derive attribute's parens, with proper handling of `::path::Trait` form.
+/// Failure on any individual entry (extremely rare in real code) is silently
+/// dropped: the next attribute or item still gets its chance.
+fn collect_derive_paths(attr: &syn::Attribute, traits: &mut Vec<String>) {
+    let _ = attr.parse_nested_meta(|meta| {
+        if let Some(seg) = meta.path.segments.last() {
+            traits.push(seg.ident.to_string());
         }
-    }
-    None
-}
-
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-/// Find the byte position of the closing bracket that matches the opening
-/// bracket at `open_pos`. Tracks nesting; ignores brackets inside string
-/// or char literals.
-fn find_matching(bytes: &[u8], open_pos: usize, open: u8, close: u8) -> Option<usize> {
-    let n = bytes.len();
-    let mut depth = 1i32;
-    let mut i = open_pos + 1;
-    while i < n {
-        let b = bytes[i];
-        // Skip over string literals to avoid balancing brackets inside.
-        if b == b'"' {
-            i += 1;
-            while i < n && bytes[i] != b'"' {
-                if bytes[i] == b'\\' && i + 1 < n {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'\'' {
-            // Could be a lifetime (e.g. 'a) or a char literal ('x' or '\n'),
-            // not always closed. Advance past the next char-like span. If the
-            // 4th-or-so char is a `'`, it's a char literal; otherwise drop.
-            let start = i;
-            i += 1;
-            if i < n && bytes[i] == b'\\' && i + 1 < n {
-                i += 2;
-            } else {
-                i += 1;
-            }
-            if i < n && bytes[i] == b'\'' {
-                i += 1;
-            } else {
-                // Treat as lifetime: rewind and skip the leading apostrophe only.
-                i = start + 1;
-            }
-            continue;
-        }
-        if b == open {
-            depth += 1;
-        } else if b == close {
-            depth -= 1;
-            if depth == 0 {
-                return Some(i);
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Replace Rust comments with spaces, preserving byte offsets. Handles line
-/// comments (`// ... \n`), block comments (`/* ... */`, non-nested), and
-/// leaves string/char literals untouched.
-fn strip_rust_comments(src: &str) -> String {
-    let bytes = src.as_bytes();
-    let n = bytes.len();
-    let mut out = Vec::with_capacity(n);
-    let mut i = 0usize;
-    while i < n {
-        let b = bytes[i];
-        // String literal: copy through as-is.
-        if b == b'"' {
-            out.push(b);
-            i += 1;
-            while i < n {
-                let c = bytes[i];
-                out.push(c);
-                if c == b'\\' && i + 1 < n {
-                    out.push(bytes[i + 1]);
-                    i += 2;
-                    continue;
-                }
-                i += 1;
-                if c == b'"' {
-                    break;
-                }
-            }
-            continue;
-        }
-        // Line comment.
-        if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
-            while i < n && bytes[i] != b'\n' {
-                out.push(b' ');
-                i += 1;
-            }
-            continue;
-        }
-        // Block comment (non-nested for simplicity; nesting is legal but rare).
-        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
-            out.push(b' ');
-            out.push(b' ');
-            i += 2;
-            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
-                i += 1;
-            }
-            // Consume the closing `*/`.
-            if i + 1 < n {
-                out.push(b' ');
-                out.push(b' ');
-                i += 2;
-            }
-            continue;
-        }
-        out.push(b);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| src.to_owned())
+        Ok(())
+    });
 }
 
 fn symbol_short_name(symbol: &str) -> &str {
@@ -952,28 +798,14 @@ mod tests {
 
     #[test]
     fn scan_derives_skips_cfg_attr() {
-        // We deliberately don't expand cfg_attr in v1 (would emit edges that
-        // don't exist for the chosen feature set).
+        // V1 skips conditional derives — without evaluating the cfg
+        // predicate we'd emit edges that may not exist in the chosen build.
         let src = r#"
             #[cfg_attr(feature = "x", derive(Deserialize))]
             struct A;
         "#;
         let got = scan_derives(src);
         assert!(got.is_empty(), "got {got:?}");
-    }
-
-    #[test]
-    fn scan_derives_resets_on_unrelated_item() {
-        let src = r#"
-            #[derive(Foo)]
-            fn not_a_type() {}
-            #[derive(Bar)]
-            struct Real;
-        "#;
-        let got = scan_derives(src);
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].0, "Real");
-        assert_eq!(got[0].1, vec!["Bar"]);
     }
 
     #[test]
@@ -995,8 +827,9 @@ mod tests {
 
     #[test]
     fn scan_derives_ignores_attrs_inside_strings() {
-        // r##"..."## so the inner `"#` of the embedded snippet doesn't end
-        // the raw string.
+        // syn parses this correctly: the inner snippet is a string literal,
+        // not source code. The hand-rolled scanner needed careful handling
+        // for this; syn just works.
         let src = r##"
             const S: &str = "#[derive(Fake)] struct NotReal";
             #[derive(Real)]
@@ -1009,41 +842,56 @@ mod tests {
     }
 
     #[test]
-    fn scan_derives_block_comments() {
+    fn scan_derives_handles_nested_block_comments() {
+        // The hand-rolled scanner mishandled `/* /* */ */`. syn does it right.
         let src = r#"
-            /* block /* not nested handled */
-            #[derive(Hidden)] struct H;
-            */
+            /* outer /* inner */ still in outer */
             #[derive(Visible)]
             struct V;
         "#;
         let got = scan_derives(src);
-        // Non-nested block comment: the inner `*/` ends the block. So the
-        // first `#[derive(Hidden)] struct H;` IS exposed. Just check Visible
-        // is captured — Hidden is collateral and acceptable.
-        assert!(
-            got.iter().any(|(name, _)| name == "V"),
-            "expected to find V, got {got:?}"
-        );
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "V");
     }
 
     #[test]
-    fn parse_derive_body_strips_paths() {
-        assert_eq!(
-            parse_derive_body("derive(Foo, ::serde::Deserialize, crate::Bar)"),
-            Some(vec![
-                "Foo".to_string(),
-                "Deserialize".to_string(),
-                "Bar".to_string(),
-            ])
-        );
+    fn scan_derives_walks_module_bodies() {
+        let src = r#"
+            mod inner {
+                #[derive(Nested)]
+                pub struct Buried;
+            }
+        "#;
+        let got = scan_derives(src);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "Buried");
+        assert_eq!(got[0].1, vec!["Nested"]);
     }
 
     #[test]
-    fn parse_derive_body_rejects_non_derive() {
-        assert_eq!(parse_derive_body("serde(rename = \"x\")"), None);
-        assert_eq!(parse_derive_body("derive()"), None);
-        assert_eq!(parse_derive_body("derive"), None);
+    fn scan_derives_walks_function_bodies() {
+        // serde's `test_suite/` defines many types inside #[test] fn bodies.
+        // The previous scanner missed these because it scanned linearly and
+        // saw `fn` as a reset. syn walks into Stmt::Item.
+        let src = r#"
+            fn test_case() {
+                #[derive(Deserialize)]
+                struct Inner { x: u32 }
+                let _: Inner = todo!();
+            }
+        "#;
+        let got = scan_derives(src);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "Inner");
+        assert_eq!(got[0].1, vec!["Deserialize"]);
+    }
+
+    #[test]
+    fn scan_derives_on_unparseable_input_returns_empty() {
+        // Should not panic — incomplete code might be passed in from a watcher
+        // during a half-written edit.
+        let got = scan_derives("fn broken( { struct Foo");
+        assert!(got.is_empty());
     }
 
     #[test]
