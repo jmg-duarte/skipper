@@ -35,15 +35,18 @@ file_contains = "tokio/src/runtime/runtime.rs"
 
 # -------- callers (incoming edges) --------
 
-# tokio::spawn is the canonical async-task entry point — should have many
-# callers across the workspace. PLAN.md called for callers from #[tokio::main]
-# bodies to verify macro expansion comes through; in practice rust-analyzer's
-# SCIP attributes those calls to expanded async blocks (kind=local) rather
-# than the source-level main(), so we assert call-edge volume instead.
+# tokio::spawn is the canonical async-task entry point. Phase 10 closed the
+# macro-expansion attribution gap (callers from #[tokio::main]/#[tokio::test]
+# bodies used to resolve to local-N symbols inside the expanded async block;
+# `resolve_to_nonlocal` now walks SCIP's enclosing_symbol chain back to the
+# source-level item). `test_macro_can_be_used_via_use` is a #[tokio::test]
+# in tokio's own test suite — its appearance among spawn's callers is the
+# regression check for the fix.
 [[callers]]
 symbol = "rust-analyzer cargo tokio 1.51.3 task/spawn/spawn()."
 min_count = 50
 depth = 1
+must_include_symbol_containing = "test_macro_can_be_used_via_use"
 
 [[callers]]
 symbol = "rust-analyzer cargo tokio 1.51.3 runtime/runtime/impl#[Runtime]block_on()."

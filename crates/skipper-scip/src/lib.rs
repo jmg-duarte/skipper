@@ -118,18 +118,29 @@ fn ingest_index(
                     indexer: indexer.to_owned(),
                 })?;
             } else if occ.symbol_roles & ROLE_IMPORT == 0 {
-                // Emit a call edge: enclosing_def → this symbol
+                // Emit a call edge: enclosing_def → this symbol.
+                //
+                // `enc` may be a `local N` symbol (closure body, async block,
+                // attribute-macro expansion like `#[tokio::main]`). `local`
+                // symbols carry no navigable identity, so walk their
+                // `enclosing_symbol` chain to the nearest non-local parent
+                // before emitting. Without this, callers of e.g. `tokio::spawn`
+                // from `#[tokio::main] fn main()` end up attributed to the
+                // expanded async block, not to source-level `main()`.
                 let ref_line = occ.range[0];
                 if let Some(enc) = enclosing_def(&def_lines, &occ.enclosing_range, ref_line)
                     && enc != occ.symbol.as_str()
                 {
-                    store.upsert_edge(&Edge {
-                        src: enc.to_owned(),
-                        dst: occ.symbol.clone(),
-                        kind: KIND_CALL,
-                        file: Some(doc.relative_path.clone()),
-                        line: Some(ref_line),
-                    })?;
+                    let src = resolve_to_nonlocal(enc, &sym_info);
+                    if src != occ.symbol.as_str() && !src.starts_with("local ") {
+                        store.upsert_edge(&Edge {
+                            src: src.to_owned(),
+                            dst: occ.symbol.clone(),
+                            kind: KIND_CALL,
+                            file: Some(doc.relative_path.clone()),
+                            line: Some(ref_line),
+                        })?;
+                    }
                 }
             }
         }
@@ -667,6 +678,43 @@ fn rel_kind(is_impl: bool, is_type_def: bool, is_ref: bool) -> Option<i32> {
     }
 }
 
+/// Walk `sym.enclosing_symbol` repeatedly until we land on a non-`local`
+/// symbol or run out of chain. `local N` SCIP symbols (closure bodies,
+/// async blocks, macro expansions) have no navigable identity — their
+/// `SymbolInformation.enclosing_symbol` points to the nearest containing
+/// function or method, which is what users actually want for callers.
+///
+/// Returns the original `sym` if it isn't local, or if the chain dead-ends
+/// at another local (no recorded enclosing symbol). The caller checks the
+/// result is non-local before emitting an edge.
+///
+/// Cycle-guarded with a small visited set in case rust-analyzer ever emits
+/// a self-referential chain.
+fn resolve_to_nonlocal<'a>(
+    sym: &'a str,
+    sym_info: &HashMap<&'a str, &'a SymbolInformation>,
+) -> &'a str {
+    if !sym.starts_with("local ") {
+        return sym;
+    }
+    let mut cur = sym;
+    let mut visited: HashSet<&str> = HashSet::new();
+    while cur.starts_with("local ") {
+        if !visited.insert(cur) {
+            return cur;
+        }
+        let Some(si) = sym_info.get(cur) else {
+            return cur;
+        };
+        let next = si.enclosing_symbol.as_str();
+        if next.is_empty() {
+            return cur;
+        }
+        cur = next;
+    }
+    cur
+}
+
 // Returns the symbol of the definition that encloses `ref_line`.
 // Prefers `enclosing_range` when set; falls back to last def at or before `ref_line`.
 fn enclosing_def<'a>(
@@ -847,6 +895,45 @@ mod tests {
             &sym_info,
         );
         assert_eq!(got_no_file, Some(imported));
+    }
+
+    #[test]
+    fn resolve_to_nonlocal_walks_chain_to_function() {
+        use scip::types::SymbolInformation;
+        let main_fn = "rust-analyzer cargo myapp 0.0.0 main().";
+        let async_block = SymbolInformation {
+            symbol: "local 0".into(),
+            enclosing_symbol: main_fn.to_owned(),
+            ..Default::default()
+        };
+        // A nested local (e.g. closure inside the async block) chains through.
+        let closure = SymbolInformation {
+            symbol: "local 1".into(),
+            enclosing_symbol: "local 0".into(),
+            ..Default::default()
+        };
+        let sym_info: HashMap<&str, &SymbolInformation> = HashMap::from([
+            ("local 0", &async_block),
+            ("local 1", &closure),
+        ]);
+        assert_eq!(resolve_to_nonlocal("local 0", &sym_info), main_fn);
+        assert_eq!(resolve_to_nonlocal("local 1", &sym_info), main_fn);
+        // Non-local input passes through.
+        assert_eq!(resolve_to_nonlocal(main_fn, &sym_info), main_fn);
+    }
+
+    #[test]
+    fn resolve_to_nonlocal_dead_end_returns_last_local() {
+        use scip::types::SymbolInformation;
+        // Top-level local with no enclosing_symbol — caller will see a local
+        // result and skip the edge emission.
+        let orphan = SymbolInformation {
+            symbol: "local 0".into(),
+            enclosing_symbol: String::new(),
+            ..Default::default()
+        };
+        let sym_info: HashMap<&str, &SymbolInformation> = HashMap::from([("local 0", &orphan)]);
+        assert_eq!(resolve_to_nonlocal("local 0", &sym_info), "local 0");
     }
 
     #[test]
