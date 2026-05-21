@@ -40,7 +40,6 @@ Defects / known limitations the gates caught. Don't let them rot — address bef
 
 - **Impl-edge resolution falls back to same-package-deprefer when imports are absent.** SCIP's `ROLE_IMPORT` occurrences feed a per-file `(file, name) → symbol` map (`build_per_file_imports`); when the file the impl lives in actually imports a `T`, that import wins. Files without an explicit `use T` (e.g. globs, prelude-only, fully-qualified paths) fall through to the −10 same-pkg-bonus heuristic. Acceptable for v1; precision only degrades when two crates expose unrelated traits with the same simple name *and* the impl-site file doesn't import either.
 - **`#[cfg_attr(predicate, derive(...))]` evaluates permissively by default.** The derive scan now expands conditional derives. With `SKIPPER_CARGO_FEATURES` unset (or `all`), every `feature = "x"` check evaluates true (max-recall default, matches `--all-features` IDE semantics). With an explicit list, `feature = "x"` is checked against the set. `cfg(test)`, `target_os = …`, etc. always evaluate true (we don't know the build target). Compound predicates `not(...)`, `all(...)`, `any(...)` recurse. Predicates we don't recognize default to true (still permissive).
-- **Nested `.gitignore`s in the watcher.** v1 reads only the workspace-root `.gitignore`. A `.gitignore` in `crates/foo/` is ignored. v2: per-directory cache, or `WalkBuilder` semantics inside the matcher.
 
 ---
 
