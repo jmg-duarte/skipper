@@ -20,9 +20,18 @@ tracing.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+criterion.workspace = true
 serde = { workspace = true }
 skipper-core.workspace = true
 skipper-indexers.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt", "fs"] }
 toml = "0.8"
+
+[[bench]]
+name = "store_queries"
+harness = false
+
+[[bench]]
+name = "index_time"
+harness = false

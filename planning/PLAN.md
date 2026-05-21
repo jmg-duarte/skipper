@@ -21,9 +21,11 @@ Phases were renumbered when the ra_ap_* split was inserted ahead of impact/conte
 |---|---|
 | 6 — Warm incremental ra_ap_* sync | ✅ done |
 | 7 — Impact + context tools | ✅ done |
-| 8 — Latency benchmarks | ⏭ next |
+| 8 — Latency benchmarks | ✅ done |
 
 Phase 7 landed: `Store::impact_radius` does reverse BFS over CALL + IMPL edges; `Store::build_context` runs FTS5 + 1-hop expansion + ranked source snippets; two new MCP tools `skipper_impact` and `skipper_context` are wired up. Impl edges are synthesized from the `impl#[X][T]` descriptor in rust-analyzer's SCIP symbols (since `is_implementation` rows are never emitted) — `crates/skipper-scip/src/lib.rs::synthesize_impl_edges`. Across the fixtures: 168 (ripgrep) / 182 (serde) / 262 (tokio) IMPL edges synthesized. Workspace root is persisted to `meta.workspace_root` during sync so `build_context` can resolve snippet paths even without `--watch`. Acceptance: `tokio.toml` asserts impact(`tokio::spawn`, depth=2) ≥ 50 symbols; `serde.toml` asserts impact(`Visitor#`, depth=1) ≥ 20 implementors (the previously-blocked trait-impl assertion); `ripgrep.toml` asserts `build_context("WalkBuilder")` returns markdown containing the seed and its source path.
+
+Phase 8 landed: criterion benches under `crates/skipper-scip/benches/` for the query side (`store_queries.rs`) and the ingest pipeline (`index_time.rs`), plus hand-driven full-index walltimes in `BENCHMARKS.md` at the repo root. The headline numbers (Apple aarch64 / 10 cores): full `skipper index tokio` 20.8 s cold (target < 30 s); `impact_radius(tokio::spawn, depth=3)` 36 ms median (target < 1 s); `callers(tokio::spawn, depth=3)` 35 ms median (target < 200 ms); `search` and `node` low-µs across all fixtures. Every Phase 8 target is met by ≥ 5× headroom. Benches reuse `tests/common/mod.rs` via `#[path = ...]` so the existing fixture-cache helper keeps a single source of truth for fixture wiring.
 
 **Fixture dev workflow.** The `tests/common` helper now reuses a cached `target/skipper-fixtures/<indexer>/<fixture>/index.scip` if one exists, so iterating on ingest code only costs a sub-second re-ingest. Drop just the `skipper.db` files to pick up ingest changes; pass `SKIPPER_FIXTURE_REFRESH=1` to force rust-analyzer to regenerate the SCIP itself.
 

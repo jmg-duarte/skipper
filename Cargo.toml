@@ -38,6 +38,7 @@ rusqlite = { version = "0.37", features = ["bundled-full"] }
 scip = "0.7"
 rmcp = { version = "1.7", features = ["server", "transport-io", "macros", "schemars"] }
 schemars = "1"
+criterion = { version = "0.8", features = ["html_reports"] }
 
 # rust-analyzer library crates (ra_ap_*). All in lockstep; bump as a group.
 # Renamed via `package = ...` so SCIP-emission code lifted from
