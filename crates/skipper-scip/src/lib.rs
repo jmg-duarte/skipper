@@ -719,12 +719,129 @@ fn parse_range(range: &[i32]) -> (i32, i32, i32, i32) {
 ///   - Macro invocations that expand to derives — not visible without
 ///     expanding the macro itself.
 fn scan_derives(src: &str) -> Vec<(String, Vec<String>)> {
+    scan_derives_with_ctx(src, &CfgCtx::from_env())
+}
+
+/// Internal entry point that takes an explicit `CfgCtx` so tests can exercise
+/// strict-feature evaluation without setting process-wide environment
+/// variables.
+fn scan_derives_with_ctx(src: &str, ctx: &CfgCtx) -> Vec<(String, Vec<String>)> {
     let Ok(file) = syn::parse_file(src) else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    visit_items(&file.items, &mut out);
+    visit_items(&file.items, ctx, &mut out);
     out
+}
+
+/// Evaluation context for `cfg_attr(predicate, ...)` predicates encountered
+/// during the derive scan. Configured at scan-start from
+/// `SKIPPER_CARGO_FEATURES`; the same format ra-inproc uses:
+///
+///   - unset or `"all"` → "permissive" mode: every `feature = "x"`
+///     check is true. Other predicates (`cfg(test)`, `target_os = "linux"`,
+///     etc.) are also true since we don't know the target. Maximizes recall —
+///     the default for a navigation tool.
+///   - comma-separated list (e.g. `"alloc,std"`) → strict mode: a
+///     `feature = "x"` check is true only if `"x"` is in the listed set.
+///     The literal token `!default` is recognized but does not affect
+///     evaluation (we don't know which features are crate defaults from SCIP).
+///
+/// Compound predicates (`not(p)`, `all(p1, p2)`, `any(p1, p2)`) recurse.
+/// Predicates we don't understand evaluate to true (permissive fallback).
+struct CfgCtx {
+    /// `true` when `feature = "x"` should always evaluate true (no
+    /// strict feature gate is in effect).
+    permissive_features: bool,
+    /// Active features, populated only when `permissive_features = false`.
+    features: HashSet<String>,
+}
+
+impl CfgCtx {
+    fn from_env() -> Self {
+        let Ok(raw) = std::env::var("SKIPPER_CARGO_FEATURES") else {
+            return Self {
+                permissive_features: true,
+                features: HashSet::new(),
+            };
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+            return Self {
+                permissive_features: true,
+                features: HashSet::new(),
+            };
+        }
+        let mut features = HashSet::new();
+        for tok in trimmed.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            if tok == "!default" {
+                continue;
+            }
+            features.insert(tok.to_owned());
+        }
+        Self {
+            permissive_features: false,
+            features,
+        }
+    }
+
+    /// Evaluate a single cfg predicate (the argument of `cfg(...)` or the
+    /// first argument of `cfg_attr(...)`).
+    ///
+    /// `Meta::Path` (e.g. `test`, `unix`): always true — best effort, we
+    /// don't know the build target.
+    /// `Meta::NameValue` with path `feature`: checked against the active
+    /// feature set (or always true in permissive mode).
+    /// `Meta::NameValue` with other paths (`target_os`, `target_arch`, …):
+    /// always true.
+    /// `Meta::List` for `not`, `all`, `any`: recurse with the obvious
+    /// logic. Anything else nested resolves to true.
+    fn eval(&self, meta: &syn::Meta) -> bool {
+        match meta {
+            syn::Meta::Path(_) => true,
+            syn::Meta::NameValue(nv) => {
+                if !nv.path.is_ident("feature") {
+                    return true;
+                }
+                if self.permissive_features {
+                    return true;
+                }
+                if let syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(s),
+                    ..
+                }) = &nv.value
+                {
+                    self.features.contains(&s.value())
+                } else {
+                    false
+                }
+            }
+            syn::Meta::List(list) => {
+                let Some(ident) = list.path.get_ident() else {
+                    return true;
+                };
+                match ident.to_string().as_str() {
+                    "not" => match list.parse_args::<syn::Meta>() {
+                        Ok(inner) => !self.eval(&inner),
+                        Err(_) => true,
+                    },
+                    "all" => match list.parse_args_with(
+                        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                    ) {
+                        Ok(metas) => metas.iter().all(|m| self.eval(m)),
+                        Err(_) => true,
+                    },
+                    "any" => match list.parse_args_with(
+                        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                    ) {
+                        Ok(metas) => metas.iter().any(|m| self.eval(m)),
+                        Err(_) => true,
+                    },
+                    _ => true,
+                }
+            }
+        }
+    }
 }
 
 /// Recursively walk `syn::Item`s, collecting (`type_name`, derived-trait names)
@@ -734,24 +851,24 @@ fn scan_derives(src: &str) -> Vec<(String, Vec<String>)> {
 ///
 /// Splitting this from `scan_derives` keeps the recursion explicit and lets
 /// tests target nested-item handling directly.
-fn visit_items(items: &[syn::Item], out: &mut Vec<(String, Vec<String>)>) {
+fn visit_items(items: &[syn::Item], ctx: &CfgCtx, out: &mut Vec<(String, Vec<String>)>) {
     for item in items {
         match item {
-            syn::Item::Struct(s) => push_if_derives(&s.ident.to_string(), &s.attrs, out),
-            syn::Item::Enum(e) => push_if_derives(&e.ident.to_string(), &e.attrs, out),
-            syn::Item::Union(u) => push_if_derives(&u.ident.to_string(), &u.attrs, out),
+            syn::Item::Struct(s) => push_if_derives(&s.ident.to_string(), &s.attrs, ctx, out),
+            syn::Item::Enum(e) => push_if_derives(&e.ident.to_string(), &e.attrs, ctx, out),
+            syn::Item::Union(u) => push_if_derives(&u.ident.to_string(), &u.attrs, ctx, out),
             syn::Item::Mod(m) => {
                 if let Some((_, items)) = &m.content {
-                    visit_items(items, out);
+                    visit_items(items, ctx, out);
                 }
             }
-            syn::Item::Fn(f) => visit_block_items(&f.block, out),
+            syn::Item::Fn(f) => visit_block_items(&f.block, ctx, out),
             syn::Item::Impl(i) => {
                 // `impl` blocks can host nested types via `const`/`fn` etc.,
                 // and consts/fns inside an impl can hold further items.
                 for ii in &i.items {
                     if let syn::ImplItem::Fn(fun) = ii {
-                        visit_block_items(&fun.block, out);
+                        visit_block_items(&fun.block, ctx, out);
                     }
                 }
             }
@@ -764,30 +881,31 @@ fn visit_items(items: &[syn::Item], out: &mut Vec<(String, Vec<String>)>) {
 /// `struct Foo;` defined inside a function body still produces derive
 /// edges. (Common in serde's `test_suite/`, which puts type definitions
 /// alongside the tests that use them.)
-fn visit_block_items(block: &syn::Block, out: &mut Vec<(String, Vec<String>)>) {
+fn visit_block_items(block: &syn::Block, ctx: &CfgCtx, out: &mut Vec<(String, Vec<String>)>) {
     for stmt in &block.stmts {
         if let syn::Stmt::Item(item) = stmt {
-            visit_items(std::slice::from_ref(item), out);
+            visit_items(std::slice::from_ref(item), ctx, out);
         }
     }
 }
 
-/// If `attrs` contain any `#[derive(...)]`, push `(type_name, trait_names)`
-/// into `out`. Trait names are the last path segment of each entry
-/// (`::serde::Deserialize` → `Deserialize`) to match the way SCIP symbol
-/// names get resolved later.
-///
-/// Note: skips `#[cfg_attr(predicate, derive(...))]` — that's a deliberate
-/// v1 cut, see `scan_derives` doc.
+/// If `attrs` contain any `#[derive(...)]` (or `#[cfg_attr(p, derive(...))]`
+/// whose predicate evaluates true under `ctx`), push `(type_name,
+/// trait_names)` into `out`. Trait names are the last path segment of each
+/// entry (`::serde::Deserialize` → `Deserialize`) to match the way SCIP
+/// symbol names get resolved later.
 fn push_if_derives(
     name: &str,
     attrs: &[syn::Attribute],
+    ctx: &CfgCtx,
     out: &mut Vec<(String, Vec<String>)>,
 ) {
     let mut traits = Vec::new();
     for attr in attrs {
         if attr.path().is_ident("derive") {
             collect_derive_paths(attr, &mut traits);
+        } else if attr.path().is_ident("cfg_attr") {
+            collect_cfg_attr_derives(attr, ctx, &mut traits);
         }
     }
     if !traits.is_empty() {
@@ -809,6 +927,40 @@ fn collect_derive_paths(attr: &syn::Attribute, traits: &mut Vec<String>) {
         }
         Ok(())
     });
+}
+
+/// Handle `#[cfg_attr(predicate, attr1, attr2, ...)]`: evaluate the
+/// predicate against `ctx`, and if true, look for any `derive(...)` among
+/// the trailing meta items and append their trait names to `traits`.
+///
+/// The attribute's args are parsed as a comma-separated list of `Meta`,
+/// so this naturally handles multiple stacked attributes within a single
+/// `cfg_attr` (which is rare but legal). Inner attributes that aren't
+/// `derive` (e.g. `cfg_attr(p, serde(rename = "x"))`) are silently ignored
+/// here — they're someone else's concern.
+fn collect_cfg_attr_derives(attr: &syn::Attribute, ctx: &CfgCtx, traits: &mut Vec<String>) {
+    let Ok(metas) = attr.parse_args_with(
+        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+    ) else {
+        return;
+    };
+    let mut iter = metas.iter();
+    let Some(pred) = iter.next() else { return };
+    if !ctx.eval(pred) {
+        return;
+    }
+    for inner in iter {
+        if let syn::Meta::List(list) = inner
+            && list.path.is_ident("derive")
+        {
+            let _ = list.parse_nested_meta(|m| {
+                if let Some(seg) = m.path.segments.last() {
+                    traits.push(seg.ident.to_string());
+                }
+                Ok(())
+            });
+        }
+    }
 }
 
 fn symbol_short_name(symbol: &str) -> &str {
@@ -939,15 +1091,84 @@ mod tests {
     }
 
     #[test]
-    fn scan_derives_skips_cfg_attr() {
-        // V1 skips conditional derives — without evaluating the cfg
-        // predicate we'd emit edges that may not exist in the chosen build.
+    fn scan_derives_cfg_attr_permissive_expands() {
+        // Permissive mode (env unset / `all`): treat all feature predicates
+        // as true and emit the inner derives. Max-recall default for a
+        // navigation tool.
+        let ctx = CfgCtx {
+            permissive_features: true,
+            features: HashSet::new(),
+        };
         let src = r#"
             #[cfg_attr(feature = "x", derive(Deserialize))]
             struct A;
         "#;
-        let got = scan_derives(src);
-        assert!(got.is_empty(), "got {got:?}");
+        let got = scan_derives_with_ctx(src, &ctx);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "A");
+        assert_eq!(got[0].1, vec!["Deserialize"]);
+    }
+
+    #[test]
+    fn scan_derives_cfg_attr_strict_gates_on_features() {
+        // Strict mode: only emit when the predicate evaluates true against
+        // the active feature set.
+        let ctx_on = CfgCtx {
+            permissive_features: false,
+            features: HashSet::from(["x".to_owned()]),
+        };
+        let ctx_off = CfgCtx {
+            permissive_features: false,
+            features: HashSet::new(),
+        };
+        let src = r#"
+            #[cfg_attr(feature = "x", derive(Deserialize))]
+            struct A;
+        "#;
+        assert_eq!(scan_derives_with_ctx(src, &ctx_on).len(), 1);
+        assert!(scan_derives_with_ctx(src, &ctx_off).is_empty());
+    }
+
+    #[test]
+    fn scan_derives_cfg_attr_compound_predicates() {
+        // not(feature = "x") flips. Strict mode without `x` makes the
+        // negation true, so the derive expands.
+        let ctx = CfgCtx {
+            permissive_features: false,
+            features: HashSet::new(),
+        };
+        let src = r#"
+            #[cfg_attr(not(feature = "x"), derive(Deserialize))]
+            struct A;
+
+            #[cfg_attr(all(feature = "x", feature = "y"), derive(Serialize))]
+            struct B;
+
+            #[cfg_attr(any(feature = "x", feature = "y"), derive(Clone))]
+            struct C;
+        "#;
+        let got = scan_derives_with_ctx(src, &ctx);
+        let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(names.contains(&"A"), "A should expand (not(feature=x) is true)");
+        assert!(!names.contains(&"B"), "B should not expand (all of inactive features)");
+        assert!(!names.contains(&"C"), "C should not expand (any of inactive features)");
+    }
+
+    #[test]
+    fn scan_derives_cfg_attr_non_derive_ignored() {
+        // cfg_attr can wrap any attribute; we only care about `derive`.
+        let ctx = CfgCtx {
+            permissive_features: true,
+            features: HashSet::new(),
+        };
+        let src = r#"
+            #[cfg_attr(feature = "x", serde(rename_all = "kebab"))]
+            #[derive(Foo)]
+            struct A;
+        "#;
+        let got = scan_derives_with_ctx(src, &ctx);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1, vec!["Foo"]);
     }
 
     #[test]
