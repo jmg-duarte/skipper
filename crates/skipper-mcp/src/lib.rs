@@ -81,138 +81,137 @@ impl SkipperServer {
     #[tool(
         description = "Search for symbols by name using full-text search. Returns symbol string, kind, file and line for each match."
     )]
-    pub async fn skipper_search(&self, p: Parameters<SearchParams>) -> String {
+    pub async fn skipper_search(&self, p: Parameters<SearchParams>) -> Result<String, String> {
         let store = lock_store(&self.store);
-        match store.search(&p.0.query, p.0.limit.unwrap_or(20).min(100) as usize) {
-            Ok(nodes) => {
-                if nodes.is_empty() {
-                    return format!("no results for {:?}", p.0.query);
-                }
-                let mut out = String::new();
-                for n in &nodes {
-                    out.push_str(&format!(
-                        "{} (kind={}) {}:{}\n",
-                        n.symbol,
-                        n.kind,
-                        n.file,
-                        n.start_line + 1
-                    ));
-                }
-                out.push_str(&format!("{} result(s)", nodes.len()));
-                out
-            }
-            Err(e) => format!("error: {e}"),
+        let nodes = store
+            .search(&p.0.query, p.0.limit.unwrap_or(20).min(100) as usize)
+            .map_err(|e| format!("search failed: {e}"))?;
+        if nodes.is_empty() {
+            return Ok(format!("no results for {:?}", p.0.query));
         }
+        let mut out = String::new();
+        for n in &nodes {
+            out.push_str(&format!(
+                "{} (kind={}) {}:{}\n",
+                n.symbol,
+                n.kind,
+                n.file,
+                n.start_line + 1
+            ));
+        }
+        out.push_str(&format!("{} result(s)", nodes.len()));
+        Ok(out)
     }
 
     #[tool(
         description = "Get full details for a specific symbol: kind, file, line range, signature, and documentation."
     )]
-    pub async fn skipper_node(&self, p: Parameters<SymbolParam>) -> String {
+    pub async fn skipper_node(&self, p: Parameters<SymbolParam>) -> Result<String, String> {
         let store = lock_store(&self.store);
-        match store.node(&p.0.symbol) {
-            Ok(Some(n)) => {
-                let mut out = format!(
-                    "symbol: {}\nkind: {}\nfile: {}\nlines: {}-{}\n",
-                    n.symbol,
-                    n.kind,
-                    n.file,
-                    n.start_line + 1,
-                    n.end_line + 1
-                );
-                if let Some(sig) = &n.signature {
-                    out.push_str(&format!("signature: {sig}\n"));
-                }
-                if let Some(doc) = &n.documentation {
-                    out.push_str(&format!("documentation: {doc}\n"));
-                }
-                out.push_str(&format!("indexer: {}", n.indexer));
-                out
-            }
-            Ok(None) => format!("symbol not found: {}", p.0.symbol),
-            Err(e) => format!("error: {e}"),
+        let node = store
+            .node(&p.0.symbol)
+            .map_err(|e| format!("node lookup failed: {e}"))?;
+        let Some(n) = node else {
+            return Ok(format!("symbol not found: {}", p.0.symbol));
+        };
+        let mut out = format!(
+            "symbol: {}\nkind: {}\nfile: {}\nlines: {}-{}\n",
+            n.symbol,
+            n.kind,
+            n.file,
+            n.start_line + 1,
+            n.end_line + 1
+        );
+        if let Some(sig) = &n.signature {
+            out.push_str(&format!("signature: {sig}\n"));
         }
+        if let Some(doc) = &n.documentation {
+            out.push_str(&format!("documentation: {doc}\n"));
+        }
+        out.push_str(&format!("indexer: {}", n.indexer));
+        Ok(out)
     }
 
     #[tool(
         description = "Find all callers of a symbol via BFS traversal. Returns src -> dst edges with file/line where available."
     )]
-    pub async fn skipper_callers(&self, p: Parameters<TraverseParams>) -> String {
+    pub async fn skipper_callers(&self, p: Parameters<TraverseParams>) -> Result<String, String> {
         let store = lock_store(&self.store);
-        match store.callers(&p.0.symbol, p.0.depth.unwrap_or(3)) {
-            Ok(edges) => format_edges(&edges),
-            Err(e) => format!("error: {e}"),
-        }
+        let edges = store
+            .callers(&p.0.symbol, p.0.depth.unwrap_or(3))
+            .map_err(|e| format!("callers traversal failed: {e}"))?;
+        Ok(format_edges(&edges))
     }
 
     #[tool(
         description = "Find all callees of a symbol via BFS traversal. Returns src -> dst edges with file/line where available."
     )]
-    pub async fn skipper_callees(&self, p: Parameters<TraverseParams>) -> String {
+    pub async fn skipper_callees(&self, p: Parameters<TraverseParams>) -> Result<String, String> {
         let store = lock_store(&self.store);
-        match store.callees(&p.0.symbol, p.0.depth.unwrap_or(3)) {
-            Ok(edges) => format_edges(&edges),
-            Err(e) => format!("error: {e}"),
-        }
+        let edges = store
+            .callees(&p.0.symbol, p.0.depth.unwrap_or(3))
+            .map_err(|e| format!("callees traversal failed: {e}"))?;
+        Ok(format_edges(&edges))
     }
 
     #[tool(
         description = "Estimate the blast radius of changing a symbol. Returns all transitively-impacted symbols: callers (recursive) plus any types that implement the symbol if it's a trait. Use this before refactoring to scope what needs review."
     )]
-    pub async fn skipper_impact(&self, p: Parameters<TraverseParams>) -> String {
+    pub async fn skipper_impact(&self, p: Parameters<TraverseParams>) -> Result<String, String> {
         let store = lock_store(&self.store);
         let depth = p.0.depth.unwrap_or(3);
-        match store.impact_radius(&p.0.symbol, depth) {
-            Ok(symbols) => {
-                if symbols.is_empty() {
-                    return format!("no impact found for {} at depth {depth}", p.0.symbol);
-                }
-                let mut out = String::new();
-                for sym in &symbols {
-                    // Best-effort hydrate to file:line; impact set can include
-                    // symbols (e.g. external traits) that have no node row.
-                    match store.node(sym) {
-                        Ok(Some(n)) => {
-                            out.push_str(&format!(
-                                "{sym}  ({}:{})\n",
-                                n.file,
-                                n.start_line + 1
-                            ));
-                        }
-                        _ => {
-                            out.push_str(sym);
-                            out.push('\n');
-                        }
-                    }
-                }
-                out.push_str(&format!(
-                    "{} impacted symbol(s) at depth {depth}",
-                    symbols.len()
-                ));
-                out
-            }
-            Err(e) => format!("error: {e}"),
+        let symbols = store
+            .impact_radius(&p.0.symbol, depth)
+            .map_err(|e| format!("impact_radius failed: {e}"))?;
+        if symbols.is_empty() {
+            return Ok(format!("no impact found for {} at depth {depth}", p.0.symbol));
         }
+        let mut out = String::new();
+        for sym in &symbols {
+            // Best-effort hydrate to file:line; impact set can include
+            // symbols (e.g. external traits) that have no node row.
+            match store.node(sym) {
+                Ok(Some(n)) => {
+                    out.push_str(&format!(
+                        "{sym}  ({}:{})\n",
+                        n.file,
+                        n.start_line + 1
+                    ));
+                }
+                _ => {
+                    out.push_str(sym);
+                    out.push('\n');
+                }
+            }
+        }
+        out.push_str(&format!(
+            "{} impacted symbol(s) at depth {depth}",
+            symbols.len()
+        ));
+        Ok(out)
     }
 
     #[tool(
         description = "Build a focused Markdown context dump for a task (e.g. \"retry logic\", \"how does spawning work\"). FTS-searches for matching symbols, expands by 1-hop callers/callees, ranks by edge density, and inlines the source for each. The snippets are complete and authoritative — do NOT re-read the files that this tool already returned source for."
     )]
-    pub async fn skipper_context(&self, p: Parameters<ContextParams>) -> String {
+    pub async fn skipper_context(&self, p: Parameters<ContextParams>) -> Result<String, String> {
         let store = lock_store(&self.store);
         let max_nodes = p.0.max_nodes.unwrap_or(8).min(30) as usize;
-        match store.build_context(&p.0.task, max_nodes, self.workspace_root.as_deref()) {
-            Ok(md) => md,
-            Err(e) => format!("error: {e}"),
-        }
+        store
+            .build_context(&p.0.task, max_nodes, self.workspace_root.as_deref())
+            .map_err(|e| format!("build_context failed: {e}"))
     }
 
     #[tool(description = "Return node and edge counts for the current index.")]
-    pub async fn skipper_status(&self) -> String {
+    pub async fn skipper_status(&self) -> Result<String, String> {
         let store = lock_store(&self.store);
-        let nodes = store.node_count().unwrap_or(0);
-        let edges = store.edge_count().unwrap_or(0);
-        format!("nodes: {nodes}\nedges: {edges}")
+        let nodes = store
+            .node_count()
+            .map_err(|e| format!("node_count failed: {e}"))?;
+        let edges = store
+            .edge_count()
+            .map_err(|e| format!("edge_count failed: {e}"))?;
+        Ok(format!("nodes: {nodes}\nedges: {edges}"))
     }
 }
 
