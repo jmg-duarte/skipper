@@ -32,19 +32,25 @@ CREATE INDEX IF NOT EXISTS edges_src ON edges(src, kind);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(
     name,
+    signature,
+    documentation,
     content='nodes',
     content_rowid='rowid'
 );
 
 CREATE TRIGGER IF NOT EXISTS nodes_fts_insert AFTER INSERT ON nodes BEGIN
-    INSERT INTO nodes_fts(rowid, name) VALUES (new.rowid, new.name);
+    INSERT INTO nodes_fts(rowid, name, signature, documentation)
+    VALUES (new.rowid, new.name, new.signature, new.documentation);
 END;
 
 CREATE TRIGGER IF NOT EXISTS nodes_fts_delete AFTER DELETE ON nodes BEGIN
-    INSERT INTO nodes_fts(nodes_fts, rowid, name) VALUES ('delete', old.rowid, old.name);
+    INSERT INTO nodes_fts(nodes_fts, rowid, name, signature, documentation)
+    VALUES ('delete', old.rowid, old.name, old.signature, old.documentation);
 END;
 
 CREATE TRIGGER IF NOT EXISTS nodes_fts_update AFTER UPDATE ON nodes BEGIN
-    INSERT INTO nodes_fts(nodes_fts, rowid, name) VALUES ('delete', old.rowid, old.name);
-    INSERT INTO nodes_fts(rowid, name) VALUES (new.rowid, new.name);
+    INSERT INTO nodes_fts(nodes_fts, rowid, name, signature, documentation)
+    VALUES ('delete', old.rowid, old.name, old.signature, old.documentation);
+    INSERT INTO nodes_fts(rowid, name, signature, documentation)
+    VALUES (new.rowid, new.name, new.signature, new.documentation);
 END;

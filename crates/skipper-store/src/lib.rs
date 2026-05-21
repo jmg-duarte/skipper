@@ -835,6 +835,25 @@ mod tests {
     }
 
     #[test]
+    fn search_matches_documentation_and_signature() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("ftsdoc.db")).unwrap();
+        let mut n = sample_node("crate::oblique");
+        n.name = "do_thing".into();
+        n.signature = Some("fn do_thing(retries: u32)".into());
+        n.documentation = Some("Performs the magnificent retry dance.".into());
+        store.upsert_node(&n).unwrap();
+
+        // Doc-text token must be findable.
+        let r1 = store.search("magnificent", 10).unwrap();
+        assert!(r1.iter().any(|node| node.symbol == "crate::oblique"));
+
+        // Signature token must be findable.
+        let r2 = store.search("retries", 10).unwrap();
+        assert!(r2.iter().any(|node| node.symbol == "crate::oblique"));
+    }
+
+    #[test]
     fn search_empty_query_returns_empty() {
         let dir = tempdir().unwrap();
         let store = Store::open(&dir.path().join("e.db")).unwrap();
