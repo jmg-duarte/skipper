@@ -147,11 +147,14 @@ fn ingest_index(
                 if rel.symbol.is_empty() {
                     continue;
                 }
-                if let Some(k) = rel_kind(
+                for k in rel_kinds(
                     rel.is_implementation,
                     rel.is_type_definition,
                     rel.is_reference,
-                ) {
+                )
+                .into_iter()
+                .flatten()
+                {
                     store.upsert_edge(&Edge {
                         src: si.symbol.clone(),
                         dst: rel.symbol.clone(),
@@ -170,11 +173,14 @@ fn ingest_index(
             if rel.symbol.is_empty() {
                 continue;
             }
-            if let Some(k) = rel_kind(
+            for k in rel_kinds(
                 rel.is_implementation,
                 rel.is_type_definition,
                 rel.is_reference,
-            ) {
+            )
+            .into_iter()
+            .flatten()
+            {
                 store.upsert_edge(&Edge {
                     src: ext.symbol.clone(),
                     dst: rel.symbol.clone(),
@@ -662,16 +668,15 @@ fn resolve_by_name<'a>(
     best
 }
 
-fn rel_kind(is_impl: bool, is_type_def: bool, is_ref: bool) -> Option<i32> {
-    if is_impl {
-        Some(KIND_IMPL)
-    } else if is_type_def {
-        Some(KIND_TYPE_OF)
-    } else if is_ref {
-        Some(KIND_REFERENCE)
-    } else {
-        None
-    }
+/// SCIP relationship flags aren't mutually exclusive — a single relationship
+/// can be both `is_implementation` and `is_reference`, for example. Return
+/// all matching edge kinds so callers can emit one edge per kind.
+fn rel_kinds(is_impl: bool, is_type_def: bool, is_ref: bool) -> [Option<i32>; 3] {
+    [
+        is_impl.then_some(KIND_IMPL),
+        is_type_def.then_some(KIND_TYPE_OF),
+        is_ref.then_some(KIND_REFERENCE),
+    ]
 }
 
 /// Walk `sym.enclosing_symbol` repeatedly until we land on a non-`local`
