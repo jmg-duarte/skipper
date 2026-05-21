@@ -219,7 +219,10 @@ impl Store {
         // SCIP `Local` kind: deprioritize so traits/functions surface ahead of
         // shadowed local variables that happen to share a name.
         const KIND_LOCAL: i32 = 61;
-        let pattern = format!("{query}*");
+        if query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let pattern = fts5_prefix_phrase(query);
         let mut stmt = self.conn.prepare(
             "SELECT n.symbol, n.kind, n.name, n.file, n.start_line, n.start_col, \
                     n.end_line, n.end_col, n.signature, n.documentation, n.indexer \
@@ -460,6 +463,15 @@ impl Store {
         }
         Ok(result)
     }
+}
+
+/// Build an FTS5 prefix-phrase MATCH pattern from arbitrary user input.
+/// Wraps the query in double quotes (escaping embedded `"` by doubling) and
+/// appends `*` so the last token matches by prefix. Keeps `:`, `^`, parens,
+/// and `NEAR` from being parsed as FTS5 operators.
+fn fts5_prefix_phrase(query: &str) -> String {
+    let escaped = query.replace('"', "\"\"");
+    format!("\"{escaped}\"*")
 }
 
 /// Read a contiguous line range from a file as a snippet. `start_line` and
@@ -791,6 +803,32 @@ mod tests {
         let store = Store::open(&dir.path().join("e.db")).unwrap();
         let md = store.build_context("nothing_matches_here", 5, None).unwrap();
         assert!(md.contains("No matching symbols found"));
+    }
+
+    #[test]
+    fn search_handles_fts5_special_chars() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("s.db")).unwrap();
+        store.upsert_node(&sample_node("crate::weird::foo")).unwrap();
+
+        // Each of these would break unescaped FTS5 MATCH parsing.
+        for q in ["foo:bar", "foo^bar", "(foo)", "NEAR foo", "foo\"bar"] {
+            // Just verify no error — match results are irrelevant for the
+            // safety claim.
+            store.search(q, 10).expect("must not break FTS5 parsing");
+        }
+
+        // The well-formed token still works.
+        let r = store.search("foo", 10).unwrap();
+        assert!(r.iter().any(|n| n.symbol == "crate::weird::foo"));
+    }
+
+    #[test]
+    fn search_empty_query_returns_empty() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("e.db")).unwrap();
+        assert!(store.search("", 10).unwrap().is_empty());
+        assert!(store.search("   ", 10).unwrap().is_empty());
     }
 
     #[test]
