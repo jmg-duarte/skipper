@@ -75,7 +75,8 @@ pub fn derive_sites_with_cfg(src: &str, ctx: &CfgContext) -> Vec<DeriveSite> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    visit_items(&file.items, ctx, &mut out);
+    let mut visitor = DeriveVisitor { ctx, out: &mut out };
+    syn::visit::Visit::visit_file(&mut visitor, &file);
     out
 }
 
@@ -210,49 +211,28 @@ impl CfgContext {
     }
 }
 
-/// Recursively walk `syn::Item`s, collecting one `DeriveSite` per
-/// `struct`/`enum`/`union` that carries any derive. Recurses into module
-/// bodies, function bodies (`Stmt::Item`), and `impl` blocks
-/// (their `fn` items can contain further nested types).
-fn visit_items(items: &[syn::Item], ctx: &CfgContext, out: &mut Vec<DeriveSite>) {
-    for item in items {
-        match item {
-            syn::Item::Struct(s) => {
-                push_if_derives(&s.ident.unraw().to_string(), &s.attrs, ctx, out)
-            }
-            syn::Item::Enum(e) => {
-                push_if_derives(&e.ident.unraw().to_string(), &e.attrs, ctx, out)
-            }
-            syn::Item::Union(u) => {
-                push_if_derives(&u.ident.unraw().to_string(), &u.attrs, ctx, out)
-            }
-            syn::Item::Mod(m) => {
-                if let Some((_, items)) = &m.content {
-                    visit_items(items, ctx, out);
-                }
-            }
-            syn::Item::Fn(f) => visit_block_items(&f.block, ctx, out),
-            syn::Item::Impl(i) => {
-                for ii in &i.items {
-                    if let syn::ImplItem::Fn(fun) = ii {
-                        visit_block_items(&fun.block, ctx, out);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
+/// `syn::visit::Visit` visitor that records one `DeriveSite` per
+/// `struct`/`enum`/`union` it encounters. Walking via the trait's default
+/// methods picks up everything: items in modules, function and method
+/// bodies, trait bodies, `Item::Const`/`Item::Static` initializers, and
+/// `ImplItem::Const` — places the older hand-rolled walker missed.
+struct DeriveVisitor<'a> {
+    ctx: &'a CfgContext,
+    out: &'a mut Vec<DeriveSite>,
 }
 
-/// Walk a `syn::Block`, descending into any `Stmt::Item` so that
-/// `struct Foo;` defined inside a function body still produces a derive
-/// site. (Common in `serde/test_suite/`, which puts type definitions
-/// alongside the tests that use them.)
-fn visit_block_items(block: &syn::Block, ctx: &CfgContext, out: &mut Vec<DeriveSite>) {
-    for stmt in &block.stmts {
-        if let syn::Stmt::Item(item) = stmt {
-            visit_items(std::slice::from_ref(item), ctx, out);
-        }
+impl<'ast> syn::visit::Visit<'ast> for DeriveVisitor<'_> {
+    fn visit_item_struct(&mut self, i: &'ast syn::ItemStruct) {
+        push_if_derives(&i.ident.unraw().to_string(), &i.attrs, self.ctx, self.out);
+        syn::visit::visit_item_struct(self, i);
+    }
+    fn visit_item_enum(&mut self, i: &'ast syn::ItemEnum) {
+        push_if_derives(&i.ident.unraw().to_string(), &i.attrs, self.ctx, self.out);
+        syn::visit::visit_item_enum(self, i);
+    }
+    fn visit_item_union(&mut self, i: &'ast syn::ItemUnion) {
+        push_if_derives(&i.ident.unraw().to_string(), &i.attrs, self.ctx, self.out);
+        syn::visit::visit_item_union(self, i);
     }
 }
 
@@ -408,6 +388,58 @@ mod tests {
         "#;
         let got = derive_sites(src);
         assert_eq!(names(&got), vec!["Buried"]);
+    }
+
+    #[test]
+    fn walks_trait_body_items() {
+        // Item::Trait was missed by the previous hand-rolled walker.
+        let src = r#"
+            trait Foo {
+                fn method(&self) {
+                    #[derive(InTraitMethod)]
+                    struct Hidden;
+                }
+            }
+        "#;
+        let got = derive_sites(src);
+        assert_eq!(names(&got), vec!["Hidden"]);
+    }
+
+    #[test]
+    fn walks_const_and_static_initializers() {
+        // Item::Const and Item::Static initializers weren't visited either.
+        let src = r#"
+            const _: () = {
+                #[derive(InConst)]
+                struct CHidden;
+            };
+
+            static _S: () = {
+                #[derive(InStatic)]
+                struct SHidden;
+                ()
+            };
+        "#;
+        let got = derive_sites(src);
+        let n = names(&got);
+        assert!(n.contains(&"CHidden"));
+        assert!(n.contains(&"SHidden"));
+    }
+
+    #[test]
+    fn walks_impl_const_initializers() {
+        // ImplItem::Const initializers — same gap.
+        let src = r#"
+            struct Outer;
+            impl Outer {
+                const _: () = {
+                    #[derive(InImplConst)]
+                    struct ICHidden;
+                };
+            }
+        "#;
+        let got = derive_sites(src);
+        assert!(names(&got).contains(&"ICHidden"));
     }
 
     #[test]

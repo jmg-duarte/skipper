@@ -6,4 +6,4 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-syn.workspace = true
+syn = { workspace = true, features = ["visit"] }
