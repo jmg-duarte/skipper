@@ -199,30 +199,30 @@ impl Store {
     }
 
     pub fn upsert_node(&self, n: &Node) -> Result<()> {
-        self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "INSERT OR REPLACE INTO nodes \
              (symbol, kind, name, file, start_line, start_col, end_line, end_col, signature, documentation, indexer) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                n.symbol, n.kind, n.name, n.file,
-                n.start_line, n.start_col, n.end_line, n.end_col,
-                n.signature, n.documentation, n.indexer
-            ],
         )?;
+        stmt.execute(params![
+            n.symbol, n.kind, n.name, n.file,
+            n.start_line, n.start_col, n.end_line, n.end_col,
+            n.signature, n.documentation, n.indexer
+        ])?;
         Ok(())
     }
 
     pub fn upsert_edge(&self, e: &Edge) -> Result<()> {
-        self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "INSERT OR IGNORE INTO edges (src, dst, kind, file, line) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                e.src,
-                e.dst,
-                e.kind,
-                e.file.as_deref().unwrap_or(""),
-                e.line.unwrap_or(-1)
-            ],
         )?;
+        stmt.execute(params![
+            e.src,
+            e.dst,
+            e.kind,
+            e.file.as_deref().unwrap_or(""),
+            e.line.unwrap_or(-1)
+        ])?;
         Ok(())
     }
 
