@@ -132,10 +132,15 @@ impl Store {
         let staging_path = self.path.clone();
         let lock = self._lock.take();
         // Drop the SQLite connection (and the now-empty Store) to flush the
-        // WAL and release any OS-level file handles before the rename.
+        // WAL and release any OS-level file handles before the rename. With
+        // the last conn gone, SQLite checkpoints and removes <staging>-wal/-shm.
         drop(self);
-        remove_sidecars(target)?;
+        // Defensive: clear any staging sidecars SQLite didn't tear down. Does
+        // not affect target or concurrent readers.
         remove_sidecars(&staging_path)?;
+        // Rename first: atomic on POSIX, replaces target's inode. Concurrent
+        // readers retain their fds to the OLD inode (held as unlinked); new
+        // openers see the new DB.
         std::fs::rename(&staging_path, target).with_context(|| {
             format!(
                 "renaming {} -> {}",
@@ -143,6 +148,12 @@ impl Store {
                 target.display()
             )
         })?;
+        // Remove the OLD target's sidecars. A stale -wal next to the new DB
+        // would be discarded by SQLite (salt mismatch), but cleaning up keeps
+        // the on-disk state tidy and avoids edge-case behavior on non-Linux.
+        // Sidecar removal AFTER rename so we never pull a -wal out from under
+        // a still-running reader on the *old* inode.
+        remove_sidecars(target)?;
         drop(lock);
         Ok(())
     }
