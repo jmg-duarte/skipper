@@ -270,12 +270,12 @@ fn incremental_blocking(
     let root = AbsPathBuf::assert_utf8(abs_workspace).normalize();
 
     // Crate-graph changes are out of scope: fall through to cold load so
-    // load_workspace_at rebuilds the crate graph and source roots.
-    let crate_graph_changed = changed.iter().any(|p| {
-        p.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n == "Cargo.toml" || n == "Cargo.lock")
-    });
+    // load_workspace_at rebuilds the crate graph and source roots. Filter
+    // out Cargo.toml/Cargo.lock under vendored deps, target/, .git/, etc. —
+    // those don't affect the workspace's crate graph.
+    let crate_graph_changed = changed
+        .iter()
+        .any(|p| is_workspace_manifest_change(workspace, p));
 
     {
         let mut guard = state.lock().expect("ra-inproc state mutex poisoned");
@@ -404,6 +404,40 @@ fn any_new_file(vfs: &Vfs, workspace: &Path, changed: &[PathBuf]) -> Option<Stri
         }
     }
     None
+}
+
+/// Returns true if the changed path is a Cargo.toml/Cargo.lock that belongs
+/// to the workspace's own crate graph (i.e. not under a tree we know never
+/// contributes member manifests: `target/`, `vendor/`, `node_modules/`,
+/// `.git/`, `.cargo/`). Paths outside `workspace` are treated conservatively
+/// as significant; the worst case is an unnecessary cold reload.
+fn is_workspace_manifest_change(workspace: &Path, p: &Path) -> bool {
+    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name != "Cargo.toml" && name != "Cargo.lock" {
+        return false;
+    }
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        workspace.join(p)
+    };
+    let Ok(rel) = abs.strip_prefix(workspace) else {
+        return true;
+    };
+    for comp in rel.components() {
+        let Some(s) = comp.as_os_str().to_str() else {
+            continue;
+        };
+        if matches!(
+            s,
+            "target" | "vendor" | "node_modules" | ".git" | ".cargo"
+        ) {
+            return false;
+        }
+    }
+    true
 }
 
 fn path_exists(workspace: &Path, path: &Path) -> bool {
@@ -815,4 +849,83 @@ fn get_relative_filepath(vfs: &Vfs, root: &AbsPathBuf, file_id: FileId) -> Optio
             .as_str()
             .to_owned(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_manifest_filter_basics() {
+        let ws = Path::new("/repo");
+
+        assert!(is_workspace_manifest_change(ws, Path::new("Cargo.toml")));
+        assert!(is_workspace_manifest_change(
+            ws,
+            Path::new("/repo/crates/foo/Cargo.toml")
+        ));
+        assert!(is_workspace_manifest_change(ws, Path::new("Cargo.lock")));
+
+        assert!(!is_workspace_manifest_change(
+            ws,
+            Path::new("/repo/target/debug/Cargo.toml")
+        ));
+        assert!(!is_workspace_manifest_change(
+            ws,
+            Path::new("/repo/vendor/serde/Cargo.toml")
+        ));
+        assert!(!is_workspace_manifest_change(
+            ws,
+            Path::new("/repo/.git/modules/foo/Cargo.toml")
+        ));
+        assert!(!is_workspace_manifest_change(
+            ws,
+            Path::new("/repo/crates/foo/src/lib.rs")
+        ));
+    }
+
+    #[test]
+    fn parse_features_env_defaults() {
+        // Ensure SKIPPER_CARGO_FEATURES is not set so we exercise the default
+        // path without depending on test ordering.
+        // SAFETY: tests in this module run in the same process; this var is
+        // only inspected by parse_features_env, which we control.
+        unsafe { std::env::remove_var("SKIPPER_CARGO_FEATURES") };
+        match parse_features_env() {
+            project_model::CargoFeatures::Selected {
+                features,
+                no_default_features,
+            } => {
+                assert!(features.is_empty());
+                assert!(!no_default_features);
+            }
+            project_model::CargoFeatures::All => {
+                panic!("default should not be All")
+            }
+        }
+    }
+
+    #[test]
+    fn parse_features_env_all_and_list() {
+        // SAFETY: parse_features_env is the only reader of this env var, and
+        // tests in this module run serially within a single process.
+        unsafe { std::env::set_var("SKIPPER_CARGO_FEATURES", "ALL") };
+        assert!(matches!(parse_features_env(), project_model::CargoFeatures::All));
+
+        unsafe {
+            std::env::set_var("SKIPPER_CARGO_FEATURES", "!default,foo,bar")
+        };
+        let f = parse_features_env();
+        if let project_model::CargoFeatures::Selected {
+            features,
+            no_default_features,
+        } = f
+        {
+            assert_eq!(features, vec!["foo".to_owned(), "bar".to_owned()]);
+            assert!(no_default_features);
+        } else {
+            panic!("expected Selected");
+        }
+        unsafe { std::env::remove_var("SKIPPER_CARGO_FEATURES") };
+    }
 }
