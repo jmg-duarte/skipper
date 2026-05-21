@@ -3,7 +3,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 const SCHEMA: &str = include_str!("schema.sql");
 
@@ -13,6 +13,19 @@ pub struct Store {
     /// Advisory lock held for the lifetime of a staging `Store`. `None` for
     /// regular (read/query) opens. Released on drop.
     _lock: Option<File>,
+}
+
+/// RAII transaction guard. Rolls back on drop unless [`commit`](Self::commit)
+/// is called. Issued by [`Store::transaction`].
+pub struct StoreTx<'a> {
+    tx: Transaction<'a>,
+}
+
+impl StoreTx<'_> {
+    pub fn commit(self) -> Result<()> {
+        self.tx.commit()?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +68,15 @@ impl Store {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Begin a transaction. The returned guard rolls back automatically on
+    /// drop; call [`StoreTx::commit`] to make changes durable. Writes issued
+    /// through the original `Store` while the guard is alive participate in
+    /// the same transaction (one shared SQLite connection).
+    pub fn transaction(&self) -> Result<StoreTx<'_>> {
+        let tx = self.conn.unchecked_transaction()?;
+        Ok(StoreTx { tx })
     }
 
     /// Open a fresh staging DB at `<target>.tmp`, holding an exclusive advisory
@@ -122,11 +144,6 @@ impl Store {
             )
         })?;
         drop(lock);
-        Ok(())
-    }
-
-    pub fn execute_batch(&self, sql: &str) -> Result<()> {
-        self.conn.execute_batch(sql)?;
         Ok(())
     }
 

@@ -42,14 +42,10 @@ pub fn ingest_with_root(
         "parsed SCIP index"
     );
 
-    store.execute_batch("BEGIN")?;
-    let result = ingest_index(&index, store, indexer.name(), workspace_root);
-    if result.is_err() {
-        let _ = store.execute_batch("ROLLBACK");
-    } else {
-        store.execute_batch("COMMIT")?;
-    }
-    result
+    // RAII: if ingest_index returns Err, `tx` drops here and rolls back.
+    let tx = store.transaction()?;
+    ingest_index(&index, store, indexer.name(), workspace_root)?;
+    tx.commit()
 }
 
 fn ingest_index(
