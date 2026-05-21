@@ -12,11 +12,11 @@ ra-inproc = ["skipper-indexers/ra-inproc"]
 
 [dependencies]
 skipper-core.workspace = true
+skipper-rust-parse.workspace = true
 skipper-store.workspace = true
 anyhow.workspace = true
 scip.workspace = true
 protobuf = "3"
-syn.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

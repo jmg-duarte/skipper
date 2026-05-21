@@ -2889,6 +2889,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "skipper-rust-parse"
+version = "0.1.0"
+dependencies = [
+ "syn",
+]
+
+[[package]]
 name = "skipper-scip"
 version = "0.1.0"
 dependencies = [
@@ -2900,8 +2907,8 @@ dependencies = [
  "serde",
  "skipper-core",
  "skipper-indexers",
+ "skipper-rust-parse",
  "skipper-store",
- "syn",
  "tempfile",
  "tokio",
  "toml 0.8.23",

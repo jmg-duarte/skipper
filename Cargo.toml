@@ -7,6 +7,7 @@ members = [
     "crates/skipper-indexers",
     "crates/skipper-mcp",
     "crates/skipper-cli",
+    "crates/skipper-rust-parse",
 ]
 
 [workspace.package]
@@ -21,6 +22,7 @@ skipper-scip = { path = "crates/skipper-scip" }
 skipper-store = { path = "crates/skipper-store" }
 skipper-indexers = { path = "crates/skipper-indexers" }
 skipper-mcp = { path = "crates/skipper-mcp" }
+skipper-rust-parse = { path = "crates/skipper-rust-parse" }
 
 anyhow = "1"
 thiserror = "2"
