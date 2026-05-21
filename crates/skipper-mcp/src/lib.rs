@@ -82,7 +82,7 @@ impl SkipperServer {
         description = "Search for symbols by name using full-text search. Returns symbol string, kind, file and line for each match."
     )]
     pub async fn skipper_search(&self, p: Parameters<SearchParams>) -> String {
-        let store = self.store.lock().unwrap();
+        let store = lock_store(&self.store);
         match store.search(&p.0.query, p.0.limit.unwrap_or(20).min(100) as usize) {
             Ok(nodes) => {
                 if nodes.is_empty() {
@@ -109,7 +109,7 @@ impl SkipperServer {
         description = "Get full details for a specific symbol: kind, file, line range, signature, and documentation."
     )]
     pub async fn skipper_node(&self, p: Parameters<SymbolParam>) -> String {
-        let store = self.store.lock().unwrap();
+        let store = lock_store(&self.store);
         match store.node(&p.0.symbol) {
             Ok(Some(n)) => {
                 let mut out = format!(
@@ -138,7 +138,7 @@ impl SkipperServer {
         description = "Find all callers of a symbol via BFS traversal. Returns src -> dst edges with file/line where available."
     )]
     pub async fn skipper_callers(&self, p: Parameters<TraverseParams>) -> String {
-        let store = self.store.lock().unwrap();
+        let store = lock_store(&self.store);
         match store.callers(&p.0.symbol, p.0.depth.unwrap_or(3)) {
             Ok(edges) => format_edges(&edges),
             Err(e) => format!("error: {e}"),
@@ -149,7 +149,7 @@ impl SkipperServer {
         description = "Find all callees of a symbol via BFS traversal. Returns src -> dst edges with file/line where available."
     )]
     pub async fn skipper_callees(&self, p: Parameters<TraverseParams>) -> String {
-        let store = self.store.lock().unwrap();
+        let store = lock_store(&self.store);
         match store.callees(&p.0.symbol, p.0.depth.unwrap_or(3)) {
             Ok(edges) => format_edges(&edges),
             Err(e) => format!("error: {e}"),
@@ -160,7 +160,7 @@ impl SkipperServer {
         description = "Estimate the blast radius of changing a symbol. Returns all transitively-impacted symbols: callers (recursive) plus any types that implement the symbol if it's a trait. Use this before refactoring to scope what needs review."
     )]
     pub async fn skipper_impact(&self, p: Parameters<TraverseParams>) -> String {
-        let store = self.store.lock().unwrap();
+        let store = lock_store(&self.store);
         let depth = p.0.depth.unwrap_or(3);
         match store.impact_radius(&p.0.symbol, depth) {
             Ok(symbols) => {
@@ -199,7 +199,7 @@ impl SkipperServer {
         description = "Build a focused Markdown context dump for a task (e.g. \"retry logic\", \"how does spawning work\"). FTS-searches for matching symbols, expands by 1-hop callers/callees, ranks by edge density, and inlines the source for each. The snippets are complete and authoritative — do NOT re-read the files that this tool already returned source for."
     )]
     pub async fn skipper_context(&self, p: Parameters<ContextParams>) -> String {
-        let store = self.store.lock().unwrap();
+        let store = lock_store(&self.store);
         let max_nodes = p.0.max_nodes.unwrap_or(8).min(30) as usize;
         match store.build_context(&p.0.task, max_nodes, self.workspace_root.as_deref()) {
             Ok(md) => md,
@@ -209,11 +209,20 @@ impl SkipperServer {
 
     #[tool(description = "Return node and edge counts for the current index.")]
     pub async fn skipper_status(&self) -> String {
-        let store = self.store.lock().unwrap();
+        let store = lock_store(&self.store);
         let nodes = store.node_count().unwrap_or(0);
         let edges = store.edge_count().unwrap_or(0);
         format!("nodes: {nodes}\nedges: {edges}")
     }
+}
+
+/// Acquire the store mutex, recovering from poisoning. Any prior panicking
+/// handler must not be allowed to take down the entire server; readers don't
+/// rely on the inner state being half-modified because individual handlers
+/// don't mutate the store directly (the watcher does, atomically, by
+/// commit_swap and replacing the inner Store).
+fn lock_store(store: &Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
+    store.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn format_edges(edges: &[skipper_store::Edge]) -> String {

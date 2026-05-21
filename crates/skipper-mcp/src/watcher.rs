@@ -291,9 +291,12 @@ async fn sync_once(
         .context("committing staging swap")?;
 
     // Reopen the live store inside the running MCP server so subsequent
-    // queries see the freshly-swapped DB.
+    // queries see the freshly-swapped DB. Recover from a poisoned mutex
+    // rather than crashing the watcher.
     let new_store = Store::open(db_path).context("reopening live store")?;
-    *store_handle.lock().unwrap() = new_store;
+    *store_handle
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = new_store;
 
     info!(nodes, edges, "reindexed and swapped");
     Ok(())
