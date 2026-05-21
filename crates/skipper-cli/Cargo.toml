@@ -18,7 +18,6 @@ rust-analyzer = ["skipper-indexers/rust-analyzer"]
 ra-inproc = ["skipper-indexers/ra-inproc"]
 
 [dependencies]
-skipper-core.workspace = true
 skipper-scip.workspace = true
 skipper-store.workspace = true
 skipper-indexers.workspace = true

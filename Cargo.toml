@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/skipper-core",
     "crates/skipper-scip",
     "crates/skipper-store",
     "crates/skipper-indexers",
@@ -17,7 +16,6 @@ license = "MIT OR Apache-2.0"
 rust-version = "1.94"
 
 [workspace.dependencies]
-skipper-core = { path = "crates/skipper-core" }
 skipper-scip = { path = "crates/skipper-scip" }
 skipper-store = { path = "crates/skipper-store" }
 skipper-indexers = { path = "crates/skipper-indexers" }

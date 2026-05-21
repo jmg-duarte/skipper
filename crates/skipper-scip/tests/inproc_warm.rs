@@ -22,7 +22,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use skipper_core::Indexer;
+use skipper_indexers::Indexer;
 use skipper_indexers::ra_inproc::RustAnalyzerInprocIndexer;
 use skipper_store::Store;
 
@@ -192,7 +192,7 @@ fn ingest_into_store(
 ) -> Store {
     let store = Store::open(db_path).expect("open store");
     store.clear().expect("clear store");
-    skipper_scip::ingest_with_root(scip_path, &store, indexer, Some(workspace))
+    skipper_scip::ingest_with_root(scip_path, &store, indexer.name(), Some(workspace))
         .expect("ingest scip");
     store
 }

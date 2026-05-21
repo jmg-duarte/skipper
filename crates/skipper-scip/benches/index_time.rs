@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
-use skipper_core::Indexer;
+use skipper_indexers::Indexer;
 use skipper_store::Store;
 
 #[path = "../tests/common/mod.rs"]
@@ -78,7 +78,7 @@ fn bench_ingest(c: &mut Criterion) {
                         skipper_scip::ingest_with_root(
                             black_box(scip_path),
                             black_box(&store),
-                            black_box(&*indexer),
+                            black_box(indexer.name()),
                             black_box(Some(fixture_root.as_path())),
                         )
                         .unwrap();

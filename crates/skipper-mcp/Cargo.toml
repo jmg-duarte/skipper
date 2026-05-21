@@ -6,7 +6,6 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-skipper-core.workspace = true
 skipper-indexers.workspace = true
 skipper-scip.workspace = true
 skipper-store.workspace = true

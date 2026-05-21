@@ -11,33 +11,13 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use async_trait::async_trait;
-use skipper_core::Indexer;
 use skipper_store::Store;
 use tempfile::tempdir;
 
 // Mirror of skipper-scip's private constant.
 const KIND_IMPL: i32 = 1;
-
-struct StubIndexer;
-
-#[async_trait]
-impl Indexer for StubIndexer {
-    fn name(&self) -> &'static str {
-        "rust-analyzer"
-    }
-    fn detect(&self, _workspace: &Path) -> bool {
-        true
-    }
-    fn extensions(&self) -> &'static [&'static str] {
-        &["rs"]
-    }
-    async fn index(&self, _workspace: &Path, out_dir: &Path) -> anyhow::Result<PathBuf> {
-        Ok(out_dir.join("index.scip"))
-    }
-}
 
 fn cached_serde_scip() -> PathBuf {
     workspace_root().join("target/skipper-fixtures/rust-analyzer/serde/index.scip")
@@ -86,7 +66,7 @@ fn serde_impl_edges_synthesized() {
     } else {
         None
     };
-    skipper_scip::ingest_with_root(&scip, &store, &StubIndexer, workspace_root)
+    skipper_scip::ingest_with_root(&scip, &store, "rust-analyzer", workspace_root)
         .expect("ingest succeeds");
 
     let impl_count = store.edge_count_by_kind(KIND_IMPL).unwrap();

@@ -23,7 +23,6 @@ ra-inproc = [
 ]
 
 [dependencies]
-skipper-core.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 tracing.workspace = true

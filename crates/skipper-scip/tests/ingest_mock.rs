@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use async_trait::async_trait;
-use skipper_core::Indexer;
+use skipper_indexers::Indexer;
 use skipper_store::Store;
 use tempfile::tempdir;
 
@@ -43,7 +43,7 @@ async fn ingest_through_mock_indexer_populates_store() {
         .await
         .expect("mock index() should copy the golden SCIP");
 
-    skipper_scip::ingest(&scip_path, &store, &indexer).expect("ingest should succeed");
+    skipper_scip::ingest(&scip_path, &store, indexer.name()).expect("ingest should succeed");
 
     let nodes = store.node_count().unwrap();
     let edges = store.edge_count().unwrap();

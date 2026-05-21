@@ -26,7 +26,7 @@ use ide::{
 use ide_db::ChangeWithProcMacros;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scip::types::{self as scip_types, SymbolInformation};
-use skipper_core::Indexer;
+use crate::Indexer;
 use tracing::{info, warn};
 use vfs::{AbsPathBuf, FileId, Vfs, VfsPath};
 

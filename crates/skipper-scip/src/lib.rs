@@ -4,7 +4,6 @@ use std::path::Path;
 use anyhow::Result;
 use protobuf::{Enum, Message};
 use scip::types::{Index, SymbolInformation};
-use skipper_core::Indexer;
 use skipper_store::{Edge, Node, Store};
 use tracing::debug;
 
@@ -16,8 +15,8 @@ const KIND_REFERENCE: i32 = 4;
 const ROLE_DEFINITION: i32 = 1;
 const ROLE_IMPORT: i32 = 2;
 
-pub fn ingest(scip_path: &Path, store: &Store, indexer: &dyn Indexer) -> Result<()> {
-    ingest_with_root(scip_path, store, indexer, None)
+pub fn ingest(scip_path: &Path, store: &Store, indexer_name: &str) -> Result<()> {
+    ingest_with_root(scip_path, store, indexer_name, None)
 }
 
 /// Same as `ingest`, but also reads source files under `workspace_root` to
@@ -31,7 +30,7 @@ pub fn ingest(scip_path: &Path, store: &Store, indexer: &dyn Indexer) -> Result<
 pub fn ingest_with_root(
     scip_path: &Path,
     store: &Store,
-    indexer: &dyn Indexer,
+    indexer_name: &str,
     workspace_root: Option<&Path>,
 ) -> Result<()> {
     let bytes = std::fs::read(scip_path)?;
@@ -44,7 +43,7 @@ pub fn ingest_with_root(
 
     // RAII: if ingest_index returns Err, `tx` drops here and rolls back.
     let tx = store.transaction()?;
-    ingest_index(&index, store, indexer.name(), workspace_root)?;
+    ingest_index(&index, store, indexer_name, workspace_root)?;
     tx.commit()
 }
 

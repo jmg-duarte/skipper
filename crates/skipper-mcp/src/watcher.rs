@@ -10,7 +10,7 @@ use notify::{RecommendedWatcher, RecursiveMode};
 use notify_debouncer_full::{
     DebounceEventResult, Debouncer, RecommendedCache, new_debouncer,
 };
-use skipper_core::Indexer;
+use skipper_indexers::Indexer;
 use skipper_store::Store;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -282,7 +282,7 @@ async fn sync_once(
 
     let staging =
         Store::open_staging(db_path).context("opening staging DB")?;
-    skipper_scip::ingest_with_root(&scip_path, &staging, indexer, Some(workspace))
+    skipper_scip::ingest_with_root(&scip_path, &staging, indexer.name(), Some(workspace))
         .context("ingesting SCIP into staging DB")?;
     let nodes = staging.node_count().unwrap_or(0);
     let edges = staging.edge_count().unwrap_or(0);

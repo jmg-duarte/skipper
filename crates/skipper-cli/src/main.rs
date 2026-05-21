@@ -159,7 +159,7 @@ async fn run_index(workspace: PathBuf, mode: IndexMode) -> Result<()> {
     check_interrupted(&interrupted)?;
 
     let staging = skipper_store::Store::open_staging(&db_path)?;
-    skipper_scip::ingest_with_root(&scip_path, &staging, &*indexer, Some(&workspace))?;
+    skipper_scip::ingest_with_root(&scip_path, &staging, indexer.name(), Some(&workspace))?;
     // Persist workspace root so `skipper_context` can resolve relative file
     // paths back to disk even when `skipper serve` runs without `--watch`.
     if let Some(ws) = workspace.to_str() {

@@ -1,4 +1,5 @@
-use skipper_core::Indexer;
+mod indexer;
+pub use indexer::Indexer;
 
 #[cfg(feature = "rust-analyzer")]
 pub mod rust_analyzer;

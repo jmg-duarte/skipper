@@ -7,7 +7,7 @@ use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use skipper_core::Indexer;
+use skipper_indexers::Indexer;
 use skipper_store::Store;
 
 pub fn workspace_root() -> PathBuf {
@@ -131,7 +131,7 @@ fn build_with(name: &str, indexer: &dyn Indexer) -> Result<FixtureStore> {
             })?
     };
 
-    skipper_scip::ingest_with_root(&scip_path, &store, indexer, Some(&fixture))
+    skipper_scip::ingest_with_root(&scip_path, &store, indexer.name(), Some(&fixture))
         .with_context(|| format!("ingesting SCIP for {name} failed"))?;
 
     Ok(FixtureStore(Mutex::new(store)))

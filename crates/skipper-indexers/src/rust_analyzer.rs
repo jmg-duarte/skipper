@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use skipper_core::Indexer;
+use crate::Indexer;
 use tracing::info;
 
 pub struct RustAnalyzerIndexer;

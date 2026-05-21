@@ -2828,7 +2828,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "skipper-core",
  "skipper-indexers",
  "skipper-mcp",
  "skipper-scip",
@@ -2836,15 +2835,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "skipper-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "serde",
 ]
 
 [[package]]
@@ -2860,7 +2850,6 @@ dependencies = [
  "ra_ap_vfs",
  "rustc-hash 2.1.2",
  "scip",
- "skipper-core",
  "tokio",
  "tracing",
 ]
@@ -2878,7 +2867,6 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "skipper-core",
  "skipper-indexers",
  "skipper-scip",
  "skipper-store",
@@ -2905,7 +2893,6 @@ dependencies = [
  "protobuf",
  "scip",
  "serde",
- "skipper-core",
  "skipper-indexers",
  "skipper-rust-parse",
  "skipper-store",
