@@ -23,6 +23,7 @@ Phases were renumbered when the ra_ap_* split was inserted ahead of impact/conte
 | 7 — Impact + context tools | ✅ done |
 | 8 — Latency benchmarks | ✅ done |
 | 9 — Derive-driven IMPL edges | ✅ done |
+| 10 — Resolution & robustness sweep | ✅ done |
 
 Phase 7 landed: `Store::impact_radius` does reverse BFS over CALL + IMPL edges; `Store::build_context` runs FTS5 + 1-hop expansion + ranked source snippets; two new MCP tools `skipper_impact` and `skipper_context` are wired up. Impl edges are synthesized from the `impl#[X][T]` descriptor in rust-analyzer's SCIP symbols (since `is_implementation` rows are never emitted) — `crates/skipper-scip/src/lib.rs::synthesize_impl_edges`. Across the fixtures: 168 (ripgrep) / 182 (serde) / 262 (tokio) IMPL edges synthesized. Workspace root is persisted to `meta.workspace_root` during sync so `build_context` can resolve snippet paths even without `--watch`. Acceptance: `tokio.toml` asserts impact(`tokio::spawn`, depth=2) ≥ 50 symbols; `serde.toml` asserts impact(`Visitor#`, depth=1) ≥ 20 implementors (the previously-blocked trait-impl assertion); `ripgrep.toml` asserts `build_context("WalkBuilder")` returns markdown containing the seed and its source path.
 
@@ -32,14 +33,17 @@ Phase 9 landed: derive-driven IMPL edges. rust-analyzer's SCIP traversal walks s
 
 The Rust source parsing lives in `crates/skipper-rust-parse/` (a new workspace crate): `syn::parse_file` + a recursive visitor that descends into module bodies, function bodies, and impl-block items. `cfg_attr` predicates evaluate against `SKIPPER_CARGO_FEATURES` — permissive when unset (`feature = "x"` always true; matches `--all-features` IDE semantics), strict when set to a comma list. Compound predicates `not(...)`, `all(...)`, `any(...)` recurse. The crate ships 12 unit tests covering both modes plus the corner cases (raw strings, nested block comments, parse errors, nested items).
 
+Phase 10 landed: closing the six open follow-ups documented after Phase 9. The bundle is documented in `planning/SUMMARY-06.md` and broken into eight commits — two refactors (`syn` swap, `skipper-rust-parse` extraction) and six targeted fixes (`use`-statement-aware impl-edge resolution, `cfg_attr` predicate evaluation, macro-expansion attribution via `enclosing_symbol` walk, runtime fallback from ra-inproc to the binary indexer on load failure, cold-fall-through on new files outside existing source roots, nested `.gitignore` support in the watcher via `LayeredGitignore`). Each touched a single concern with a regression test; the original PLAN follow-ups list is now empty.
+
 **Fixture dev workflow.** The `tests/common` helper now reuses a cached `target/skipper-fixtures/<indexer>/<fixture>/index.scip` if one exists, so iterating on ingest code only costs a sub-second re-ingest. Drop just the `skipper.db` files to pick up ingest changes; pass `SKIPPER_FIXTURE_REFRESH=1` to force rust-analyzer to regenerate the SCIP itself.
 
-### Open follow-ups
+### Known design choices
 
-Defects / known limitations the gates caught. Don't let them rot — address before or during the phase that depends on them.
+Not defects — deliberate tradeoffs in v1 that may surface in unusual codebases. Documented here so users know what to expect.
 
-- **Impl-edge resolution falls back to same-package-deprefer when imports are absent.** SCIP's `ROLE_IMPORT` occurrences feed a per-file `(file, name) → symbol` map (`build_per_file_imports`); when the file the impl lives in actually imports a `T`, that import wins. Files without an explicit `use T` (e.g. globs, prelude-only, fully-qualified paths) fall through to the −10 same-pkg-bonus heuristic. Acceptable for v1; precision only degrades when two crates expose unrelated traits with the same simple name *and* the impl-site file doesn't import either.
-- **`#[cfg_attr(predicate, derive(...))]` evaluates permissively by default.** The derive scan now expands conditional derives. With `SKIPPER_CARGO_FEATURES` unset (or `all`), every `feature = "x"` check evaluates true (max-recall default, matches `--all-features` IDE semantics). With an explicit list, `feature = "x"` is checked against the set. `cfg(test)`, `target_os = …`, etc. always evaluate true (we don't know the build target). Compound predicates `not(...)`, `all(...)`, `any(...)` recurse. Predicates we don't recognize default to true (still permissive).
+- **Impl-edge trait resolution falls back to same-package-deprefer when imports are absent.** SCIP's `ROLE_IMPORT` occurrences feed a per-file `(file, name) → symbol` map (`build_per_file_imports`); when the file the impl lives in actually imports a `T`, that import wins. Files without an explicit `use T` (glob imports, prelude-only, fully-qualified paths) fall through to the −10 same-pkg-bonus heuristic. Precision only degrades when two crates expose unrelated traits with the same simple name *and* the impl-site file doesn't import either.
+- **`#[cfg_attr(predicate, derive(...))]` evaluates permissively by default.** With `SKIPPER_CARGO_FEATURES` unset (or `all`), every `feature = "x"` check evaluates true (max-recall default, matches `--all-features` IDE semantics). With an explicit list, `feature = "x"` is checked against the set. `cfg(test)`, `target_os = …`, etc. always evaluate true (we don't know the build target). Compound predicates `not(...)`, `all(...)`, `any(...)` recurse. Predicates we don't recognize default to true.
+- **`SKIPPER_RA_INPROC_NO_FALLBACK=1`** opts out of the binary-indexer fallback that ra-inproc otherwise uses when its in-process load fails. Useful for debugging in-proc issues that would otherwise be masked.
 
 ---
 
