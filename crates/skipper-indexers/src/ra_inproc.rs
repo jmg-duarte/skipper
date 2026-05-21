@@ -32,13 +32,34 @@ use vfs::{AbsPathBuf, FileId, Vfs, VfsPath};
 
 pub struct RustAnalyzerInprocIndexer {
     state: Arc<Mutex<Option<InprocState>>>,
+    /// Optional fallback used when the in-process load fails at runtime
+    /// (e.g. `load_workspace_at` returns an error due to toolchain drift,
+    /// a corrupt `Cargo.lock`, an OOM during salsa cache prefill, etc.).
+    /// `Some` only when the `rust-analyzer` cargo feature is also enabled —
+    /// otherwise we surface the in-proc error directly with no second try.
+    ///
+    /// Disable runtime fallback via `SKIPPER_RA_INPROC_NO_FALLBACK=1` when
+    /// debugging in-proc errors (otherwise the binary fallback masks them).
+    #[cfg(feature = "rust-analyzer")]
+    fallback: crate::rust_analyzer::RustAnalyzerIndexer,
 }
 
 impl Default for RustAnalyzerInprocIndexer {
     fn default() -> Self {
         Self {
             state: Arc::new(Mutex::new(None)),
+            #[cfg(feature = "rust-analyzer")]
+            fallback: crate::rust_analyzer::RustAnalyzerIndexer,
         }
+    }
+}
+
+impl RustAnalyzerInprocIndexer {
+    /// True when the user has opted out of binary fallback (env var set).
+    /// We honor this both for `index` (cold load) and `index_incremental`
+    /// (which falls through to cold load on stale state).
+    fn fallback_disabled() -> bool {
+        std::env::var_os("SKIPPER_RA_INPROC_NO_FALLBACK").is_some()
     }
 }
 
@@ -64,11 +85,14 @@ impl Indexer for RustAnalyzerInprocIndexer {
 
     async fn index(&self, workspace: &Path, out_dir: &Path) -> Result<PathBuf> {
         let state = self.state.clone();
-        let workspace = workspace.to_path_buf();
-        let out_dir = out_dir.to_path_buf();
-        tokio::task::spawn_blocking(move || index_blocking(&state, &workspace, &out_dir))
-            .await
-            .map_err(|e| anyhow!("ra-inproc index task panicked: {e}"))?
+        let workspace_owned = workspace.to_path_buf();
+        let out_dir_owned = out_dir.to_path_buf();
+        let result = tokio::task::spawn_blocking(move || {
+            index_blocking(&state, &workspace_owned, &out_dir_owned)
+        })
+        .await
+        .map_err(|e| anyhow!("ra-inproc index task panicked: {e}"))?;
+        self.maybe_fallback(result, workspace, out_dir).await
     }
 
     async fn index_incremental(
@@ -78,14 +102,55 @@ impl Indexer for RustAnalyzerInprocIndexer {
         out_dir: &Path,
     ) -> Result<PathBuf> {
         let state = self.state.clone();
-        let workspace = workspace.to_path_buf();
-        let changed = changed.to_vec();
-        let out_dir = out_dir.to_path_buf();
-        tokio::task::spawn_blocking(move || {
-            incremental_blocking(&state, &workspace, &changed, &out_dir)
+        let workspace_owned = workspace.to_path_buf();
+        let changed_owned = changed.to_vec();
+        let out_dir_owned = out_dir.to_path_buf();
+        let result = tokio::task::spawn_blocking(move || {
+            incremental_blocking(&state, &workspace_owned, &changed_owned, &out_dir_owned)
         })
         .await
-        .map_err(|e| anyhow!("ra-inproc incremental task panicked: {e}"))?
+        .map_err(|e| anyhow!("ra-inproc incremental task panicked: {e}"))?;
+        self.maybe_fallback(result, workspace, out_dir).await
+    }
+}
+
+impl RustAnalyzerInprocIndexer {
+    /// If the in-proc attempt failed and binary fallback is available
+    /// (rust-analyzer feature compiled in, opt-out env not set, the failure
+    /// looks like a real load error rather than e.g. an out-dir write
+    /// permission issue we'd hit again), retry via the binary indexer.
+    ///
+    /// Otherwise surface the original error untouched.
+    async fn maybe_fallback(
+        &self,
+        result: Result<PathBuf>,
+        workspace: &Path,
+        out_dir: &Path,
+    ) -> Result<PathBuf> {
+        let err = match result {
+            Ok(p) => return Ok(p),
+            Err(e) => e,
+        };
+        if Self::fallback_disabled() {
+            return Err(err);
+        }
+        #[cfg(feature = "rust-analyzer")]
+        {
+            warn!(
+                "ra-inproc indexing failed: {err:#}. \
+                 Falling back to `rust-analyzer scip`. \
+                 Set SKIPPER_RA_INPROC_NO_FALLBACK=1 to surface the original error."
+            );
+            // Drop any half-built warm state so the next sync doesn't try to
+            // reuse a partially-populated host.
+            *self.state.lock().expect("ra-inproc state mutex poisoned") = None;
+            return self.fallback.index(workspace, out_dir).await;
+        }
+        #[cfg(not(feature = "rust-analyzer"))]
+        {
+            let _ = (workspace, out_dir);
+            Err(err)
+        }
     }
 }
 
