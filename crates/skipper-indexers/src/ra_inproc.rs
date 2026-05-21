@@ -321,28 +321,13 @@ fn incremental_blocking(
         let mut change = ChangeWithProcMacros::default();
 
         for path in changed {
-            let raw_abs = if path.is_absolute() {
-                path.clone()
-            } else {
-                workspace.join(path)
+            let Some((abs, vfs_path)) = resolve_changed_path(workspace, path) else {
+                warn!(
+                    "ra-inproc: skipping unresolvable changed path: {}",
+                    path.display()
+                );
+                continue;
             };
-            // Match the canonicalized paths Vfs holds — without this, a file
-            // we set_file_contents on would be a *different* FileId from the
-            // one load_workspace_at allocated, and salsa would re-parse from
-            // scratch on both. Fall back to the joined path on failure
-            // (e.g., deleted files).
-            let abs = raw_abs.canonicalize().unwrap_or(raw_abs);
-            let abs_utf8 = match abs.to_str().and_then(|s| AbsPathBuf::try_from(s).ok()) {
-                Some(p) => p.normalize(),
-                None => {
-                    warn!(
-                        "ra-inproc: skipping non-utf8 or non-absolute path: {}",
-                        abs.display()
-                    );
-                    continue;
-                }
-            };
-            let vfs_path = VfsPath::from(abs_utf8);
 
             match std::fs::read(&abs) {
                 Ok(bytes) => {
@@ -406,29 +391,54 @@ fn incremental_blocking(
 /// FileId).
 fn any_new_file(vfs: &Vfs, workspace: &Path, changed: &[PathBuf]) -> Option<String> {
     for path in changed {
-        let raw_abs = if path.is_absolute() {
-            path.clone()
-        } else {
-            workspace.join(path)
-        };
-        let Ok(abs) = raw_abs.canonicalize() else {
-            // canonicalize fails on non-existent paths — treat as deletion,
-            // which uses an existing FileId via set_file_contents(None).
+        // canonicalize fails on non-existent paths — treat them as deletions
+        // (which use an existing FileId via set_file_contents(None)).
+        if !path_exists(workspace, path) {
+            continue;
+        }
+        let Some((_, vfs_path)) = resolve_changed_path(workspace, path) else {
             continue;
         };
-        let Some(abs_utf8) = abs
-            .to_str()
-            .and_then(|s| AbsPathBuf::try_from(s).ok())
-            .map(|p| p.normalize())
-        else {
-            continue;
-        };
-        let vfs_path = VfsPath::from(abs_utf8);
         if vfs.file_id(&vfs_path).is_none() {
             return Some(format!("{}", path.display()));
         }
     }
     None
+}
+
+fn path_exists(workspace: &Path, path: &Path) -> bool {
+    let raw = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workspace.join(path)
+    };
+    raw.exists()
+}
+
+/// Resolve a changed path to (absolute_path, VfsPath). For deletions
+/// (`canonicalize` fails on the file itself) we canonicalize the parent
+/// directory and append the filename, which produces a VfsPath that matches
+/// the canonical path Vfs holds — so `set_file_contents(_, None)` actually
+/// finds the existing FileId instead of allocating a new one.
+fn resolve_changed_path(workspace: &Path, path: &Path) -> Option<(PathBuf, VfsPath)> {
+    let raw_abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workspace.join(path)
+    };
+    let canonical = if let Ok(abs) = raw_abs.canonicalize() {
+        abs
+    } else {
+        let parent = raw_abs.parent()?.canonicalize().ok()?;
+        let name = raw_abs.file_name()?;
+        parent.join(name)
+    };
+    let abs_utf8 = canonical
+        .to_str()
+        .and_then(|s| AbsPathBuf::try_from(s).ok())
+        .map(|p| p.normalize())?;
+    let vfs_path = VfsPath::from(abs_utf8);
+    Some((canonical, vfs_path))
 }
 
 fn emit_scip(host: &AnalysisHost, vfs: &Vfs, root: &AbsPathBuf, out_dir: &Path) -> Result<PathBuf> {
