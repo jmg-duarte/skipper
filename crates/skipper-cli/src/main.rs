@@ -1,4 +1,6 @@
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -88,7 +90,40 @@ enum IndexMode {
     Incremental,
 }
 
+/// Install a Ctrl-C handler that flips an atomic flag on the first signal.
+/// A second signal force-exits the process. The flag is consumed at safe
+/// checkpoints in `run_index` so the user can interrupt cleanly without
+/// risking a half-committed staging DB.
+fn install_interrupt_flag() -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    let watcher = flag.clone();
+    tokio::spawn(async move {
+        loop {
+            if tokio::signal::ctrl_c().await.is_err() {
+                return;
+            }
+            if watcher.swap(true, Ordering::SeqCst) {
+                // Second Ctrl-C — force exit.
+                eprintln!("\nforced exit (second Ctrl-C)");
+                std::process::exit(130);
+            }
+            eprintln!(
+                "\n(Ctrl-C) finishing current step before exiting; press again to force exit"
+            );
+        }
+    });
+    flag
+}
+
+fn check_interrupted(flag: &AtomicBool) -> Result<()> {
+    if flag.load(Ordering::SeqCst) {
+        anyhow::bail!("interrupted; staging discarded");
+    }
+    Ok(())
+}
+
 async fn run_index(workspace: PathBuf, mode: IndexMode) -> Result<()> {
+    let interrupted = install_interrupt_flag();
     let workspace = workspace
         .canonicalize()
         .context("workspace path does not exist")?;
@@ -121,6 +156,7 @@ async fn run_index(workspace: PathBuf, mode: IndexMode) -> Result<()> {
                 .await?
         }
     };
+    check_interrupted(&interrupted)?;
 
     let staging = skipper_store::Store::open_staging(&db_path)?;
     skipper_scip::ingest_with_root(&scip_path, &staging, &*indexer, Some(&workspace))?;
@@ -131,6 +167,10 @@ async fn run_index(workspace: PathBuf, mode: IndexMode) -> Result<()> {
     }
     let nodes = staging.node_count()?;
     let edges = staging.edge_count()?;
+    // Last safe interrupt point: once commit_swap starts, the rename is
+    // atomic at the filesystem level, so we run it without interruption
+    // checks. A second Ctrl-C still force-exits via install_interrupt_flag.
+    check_interrupted(&interrupted)?;
     staging.commit_swap(&db_path)?;
 
     eprintln!(
