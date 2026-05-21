@@ -36,6 +36,8 @@
 
 use std::collections::HashSet;
 
+use syn::ext::IdentExt;
+
 /// One `#[derive(...)]` annotation on a `struct`, `enum`, or `union`.
 ///
 /// `traits` carries the *last path segment* of each derived trait, since
@@ -215,9 +217,15 @@ impl CfgContext {
 fn visit_items(items: &[syn::Item], ctx: &CfgContext, out: &mut Vec<DeriveSite>) {
     for item in items {
         match item {
-            syn::Item::Struct(s) => push_if_derives(&s.ident.to_string(), &s.attrs, ctx, out),
-            syn::Item::Enum(e) => push_if_derives(&e.ident.to_string(), &e.attrs, ctx, out),
-            syn::Item::Union(u) => push_if_derives(&u.ident.to_string(), &u.attrs, ctx, out),
+            syn::Item::Struct(s) => {
+                push_if_derives(&s.ident.unraw().to_string(), &s.attrs, ctx, out)
+            }
+            syn::Item::Enum(e) => {
+                push_if_derives(&e.ident.unraw().to_string(), &e.attrs, ctx, out)
+            }
+            syn::Item::Union(u) => {
+                push_if_derives(&u.ident.unraw().to_string(), &u.attrs, ctx, out)
+            }
             syn::Item::Mod(m) => {
                 if let Some((_, items)) = &m.content {
                     visit_items(items, ctx, out);
@@ -281,7 +289,7 @@ fn push_if_derives(
 fn collect_derive_paths(attr: &syn::Attribute, traits: &mut Vec<String>) {
     let _ = attr.parse_nested_meta(|meta| {
         if let Some(seg) = meta.path.segments.last() {
-            traits.push(seg.ident.to_string());
+            traits.push(seg.ident.unraw().to_string());
         }
         Ok(())
     });
@@ -310,7 +318,7 @@ fn collect_cfg_attr_derives(attr: &syn::Attribute, ctx: &CfgContext, traits: &mu
         {
             let _ = list.parse_nested_meta(|m| {
                 if let Some(seg) = m.path.segments.last() {
-                    traits.push(seg.ident.to_string());
+                    traits.push(seg.ident.unraw().to_string());
                 }
                 Ok(())
             });
@@ -413,6 +421,21 @@ mod tests {
         "#;
         let got = derive_sites(src);
         assert_eq!(names(&got), vec!["Inner"]);
+    }
+
+    #[test]
+    fn raw_idents_are_unraw_ed() {
+        // Type and trait names declared as raw idents (`r#try`, `r#async`)
+        // must lose their `r#` prefix so downstream string compares to bare
+        // names land.
+        let src = r#"
+            #[derive(r#async, ::foo::r#try, Normal)]
+            struct r#async;
+        "#;
+        let got = derive_sites(src);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].type_name, "async");
+        assert_eq!(got[0].traits, vec!["async", "try", "Normal"]);
     }
 
     #[test]
