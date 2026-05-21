@@ -99,7 +99,10 @@ fn ingest_index(
                         .map(|d| d.text.clone())
                         .filter(|t| !t.is_empty())
                 });
-                let (sl, sc, el, ec) = parse_range(&occ.range);
+                let Some((sl, sc, el, ec)) = parse_range(&occ.range) else {
+                    debug!(symbol = occ.symbol.as_str(), len = occ.range.len(), "malformed SCIP range, skipping node");
+                    continue;
+                };
                 store.upsert_node(&Node {
                     symbol: occ.symbol.clone(),
                     kind,
@@ -739,11 +742,15 @@ fn enclosing_def<'a>(
     }
 }
 
-fn parse_range(range: &[i32]) -> (i32, i32, i32, i32) {
+/// SCIP ranges are either `[line, start_col, end_col]` (single-line span) or
+/// `[start_line, start_col, end_line, end_col]`. Any other shape is malformed
+/// and indistinguishable from a legitimate origin-of-file (0,0,0,0) range, so
+/// signal it as `None` and let callers decide whether to skip.
+fn parse_range(range: &[i32]) -> Option<(i32, i32, i32, i32)> {
     match range.len() {
-        3 => (range[0], range[1], range[0], range[2]),
-        4 => (range[0], range[1], range[2], range[3]),
-        _ => (0, 0, 0, 0),
+        3 => Some((range[0], range[1], range[0], range[2])),
+        4 => Some((range[0], range[1], range[2], range[3])),
+        _ => None,
     }
 }
 
