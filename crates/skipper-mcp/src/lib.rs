@@ -138,7 +138,7 @@ impl SkipperServer {
     pub async fn skipper_callers(&self, p: Parameters<TraverseParams>) -> Result<String, String> {
         let store = lock_store(&self.store);
         let edges = store
-            .callers(&p.0.symbol, p.0.depth.unwrap_or(3))
+            .callers(&p.0.symbol, clamp_depth(p.0.depth))
             .map_err(|e| format!("callers traversal failed: {e}"))?;
         Ok(format_edges(&edges))
     }
@@ -149,7 +149,7 @@ impl SkipperServer {
     pub async fn skipper_callees(&self, p: Parameters<TraverseParams>) -> Result<String, String> {
         let store = lock_store(&self.store);
         let edges = store
-            .callees(&p.0.symbol, p.0.depth.unwrap_or(3))
+            .callees(&p.0.symbol, clamp_depth(p.0.depth))
             .map_err(|e| format!("callees traversal failed: {e}"))?;
         Ok(format_edges(&edges))
     }
@@ -159,7 +159,7 @@ impl SkipperServer {
     )]
     pub async fn skipper_impact(&self, p: Parameters<TraverseParams>) -> Result<String, String> {
         let store = lock_store(&self.store);
-        let depth = p.0.depth.unwrap_or(3);
+        let depth = clamp_depth(p.0.depth);
         let symbols = store
             .impact_radius(&p.0.symbol, depth)
             .map_err(|e| format!("impact_radius failed: {e}"))?;
@@ -213,6 +213,16 @@ impl SkipperServer {
             .map_err(|e| format!("edge_count failed: {e}"))?;
         Ok(format!("nodes: {nodes}\nedges: {edges}"))
     }
+}
+
+/// Default BFS depth when the caller omits one.
+const DEFAULT_DEPTH: u32 = 3;
+/// Max BFS depth honored by `skipper_callers`/`skipper_callees`/`skipper_impact`.
+/// Matches the cap inside the store; documented in the tool param schema.
+const MAX_DEPTH: u32 = 5;
+
+fn clamp_depth(depth: Option<u32>) -> u32 {
+    depth.unwrap_or(DEFAULT_DEPTH).min(MAX_DEPTH)
 }
 
 /// Acquire the store mutex, recovering from poisoning. Any prior panicking
