@@ -53,3 +53,19 @@ depth = 3
 symbol = "rust-analyzer cargo ignore 0.4.24 walk/impl#[WalkBuilder]build()."
 min_count = 1
 depth = 3
+
+# -------- context (Phase 7) --------
+
+# PLAN.md acceptance: `skipper_context("retry logic")` against ripgrep must
+# return plausible files. ripgrep doesn't have a literal "retry" subsystem,
+# so we exercise the FTS+expansion pipeline against a topic that genuinely
+# lives in the codebase: directory walking. WalkBuilder is the seed FTS hit;
+# its expansion should pull in Walk and related symbols.
+[[context]]
+task = "WalkBuilder"
+max_nodes = 8
+must_contain = [
+    "# Context for",
+    "WalkBuilder",
+    "src/walk.rs",
+]

@@ -56,3 +56,13 @@ depth = 2
 symbol = "rust-analyzer cargo tokio 1.51.3 runtime/runtime/impl#[Runtime]block_on()."
 min_count = 1
 depth = 2
+
+# -------- impact (Phase 7) --------
+
+# tokio::spawn is the canonical entry point; transitive callers at depth=2
+# should easily clear 50 — Phase 7's acceptance criterion. spawn() is a free
+# function so its impact set is just the transitive callers (no IMPL edges).
+[[impact]]
+symbol = "rust-analyzer cargo tokio 1.51.3 task/spawn/spawn()."
+depth = 2
+min_count = 50

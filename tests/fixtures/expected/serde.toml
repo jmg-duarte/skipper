@@ -52,3 +52,16 @@ depth = 2
 symbol = "rust-analyzer cargo serde_core 1.0.228 de/Deserializer#deserialize_str()."
 min_count = 1
 depth = 2
+
+# -------- impact (Phase 7) --------
+
+# `Visitor` is the trait serde hand-writes impls for the most (≈38 in the
+# current fixture). impact_radius reverses across IMPL edges, so even at
+# depth=1 it should surface most of those types. This is the assertion the
+# PLAN's "no impl edges from rust-analyzer's SCIP" follow-up was blocking;
+# now that ingest synthesizes IMPL edges from `impl#[X][T]` descriptors, the
+# trait reaches its implementors.
+[[impact]]
+symbol = "rust-analyzer cargo serde_core 1.0.228 de/Visitor#"
+depth = 1
+min_count = 20

@@ -67,17 +67,26 @@ async fn make_client(
 }
 
 #[tokio::test]
-async fn tools_list_returns_five_tools() {
+async fn tools_list_returns_all_tools() {
     let (_dir, store) = make_test_store();
     let client = make_client(store).await;
     let result = client.peer().list_tools(Default::default()).await.unwrap();
-    assert_eq!(result.tools.len(), 5);
     let names: Vec<_> = result.tools.iter().map(|t| t.name.as_ref()).collect();
-    assert!(names.contains(&"skipper_search"));
-    assert!(names.contains(&"skipper_node"));
-    assert!(names.contains(&"skipper_callers"));
-    assert!(names.contains(&"skipper_callees"));
-    assert!(names.contains(&"skipper_status"));
+    for expected in [
+        "skipper_search",
+        "skipper_node",
+        "skipper_callers",
+        "skipper_callees",
+        "skipper_status",
+        "skipper_impact",
+        "skipper_context",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "missing tool {expected}; got {names:?}"
+        );
+    }
+    assert_eq!(result.tools.len(), 7, "got {names:?}");
 }
 
 #[tokio::test]
@@ -166,4 +175,47 @@ async fn skipper_callees_finds_edge() {
     assert!(!result.is_error.unwrap_or(false));
     let text = result.content[0].as_text().unwrap().text.as_str();
     assert!(text.contains("test_crate::foo"), "got: {text:?}");
+}
+
+#[tokio::test]
+async fn skipper_impact_returns_callers_set() {
+    let (_dir, store) = make_test_store();
+    let client = make_client(store).await;
+    let args = serde_json::json!({"symbol": "test_crate::foo", "depth": 2});
+    let result = client
+        .peer()
+        .call_tool(
+            CallToolRequestParams::new("skipper_impact")
+                .with_arguments(args.as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    assert!(!result.is_error.unwrap_or(false));
+    let text = result.content[0].as_text().unwrap().text.as_str();
+    // bar calls foo; impact(foo) must include bar with its file:line hydrated.
+    assert!(text.contains("test_crate::bar"), "got: {text:?}");
+    assert!(text.contains("src/lib.rs"), "got: {text:?}");
+    assert!(text.contains("impacted symbol"), "got: {text:?}");
+}
+
+#[tokio::test]
+async fn skipper_context_returns_markdown() {
+    let (_dir, store) = make_test_store();
+    let client = make_client(store).await;
+    let args = serde_json::json!({"task": "foo", "max_nodes": 5});
+    let result = client
+        .peer()
+        .call_tool(
+            CallToolRequestParams::new("skipper_context")
+                .with_arguments(args.as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    assert!(!result.is_error.unwrap_or(false));
+    let text = result.content[0].as_text().unwrap().text.as_str();
+    assert!(text.contains("# Context for"), "got: {text:?}");
+    assert!(text.contains("test_crate::foo"), "got: {text:?}");
+    // Workspace root isn't set in the test store, so snippets are omitted —
+    // but the summary block + symbol entries must still render.
+    assert!(text.contains("authoritative"));
 }

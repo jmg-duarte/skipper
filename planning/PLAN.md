@@ -20,14 +20,19 @@ Phases were renumbered when the ra_ap_* split was inserted ahead of impact/conte
 | Phase | State |
 |---|---|
 | 6 — Warm incremental ra_ap_* sync | ✅ done |
-| 7 — Impact + context tools | ⏭ next |
-| 8 — Latency benchmarks | ⏳ pending |
+| 7 — Impact + context tools | ✅ done |
+| 8 — Latency benchmarks | ⏭ next |
+
+Phase 7 landed: `Store::impact_radius` does reverse BFS over CALL + IMPL edges; `Store::build_context` runs FTS5 + 1-hop expansion + ranked source snippets; two new MCP tools `skipper_impact` and `skipper_context` are wired up. Impl edges are synthesized from the `impl#[X][T]` descriptor in rust-analyzer's SCIP symbols (since `is_implementation` rows are never emitted) — `crates/skipper-scip/src/lib.rs::synthesize_impl_edges`. Across the fixtures: 168 (ripgrep) / 182 (serde) / 262 (tokio) IMPL edges synthesized. Workspace root is persisted to `meta.workspace_root` during sync so `build_context` can resolve snippet paths even without `--watch`. Acceptance: `tokio.toml` asserts impact(`tokio::spawn`, depth=2) ≥ 50 symbols; `serde.toml` asserts impact(`Visitor#`, depth=1) ≥ 20 implementors (the previously-blocked trait-impl assertion); `ripgrep.toml` asserts `build_context("WalkBuilder")` returns markdown containing the seed and its source path.
+
+**Fixture dev workflow.** The `tests/common` helper now reuses a cached `target/skipper-fixtures/<indexer>/<fixture>/index.scip` if one exists, so iterating on ingest code only costs a sub-second re-ingest. Drop just the `skipper.db` files to pick up ingest changes; pass `SKIPPER_FIXTURE_REFRESH=1` to force rust-analyzer to regenerate the SCIP itself.
 
 ### Open follow-ups
 
 Defects / known limitations the gates caught. Don't let them rot — address before or during the phase that depends on them.
 
-- **No `impl` edges from rust-analyzer's SCIP.** `is_implementation` relationships aren't emitted on any of the three fixtures (0 impl edges across the board). The trait-impl assertion can't be written until ingest gains an alternate path (likely: synthesize impl edges from SCIP `Kind` info on impl-block definitions). **Blocks the `impact` tool in Phase 7 if not fixed first.**
+- **Impl-edge resolution is name-based and approximate.** For a `impl#[X][T]` block we look up T by display name; same-package matches are *depreferred* (−10) so that e.g. impls in `serde_test_suite` route to `serde_core::Deserialize#` instead of the local `fake_serde::Deserialize#`. This still loses precision when two crates expose unrelated traits with the same simple name; we'd need import-scope analysis to disambiguate, which SCIP doesn't carry. Acceptable for v1; revisit if user reports surprising impact_radius results.
+- **#[derive] impls don't appear as IMPL edges.** rust-analyzer's SCIP run doesn't expand derive macros, so `#[derive(Deserialize)]` doesn't surface as an `impl#[Foo][Deserialize]…` block. Only hand-written impls become edges. impact_radius on a derive-heavy trait will undercount implementors. Defer until we have proc-macro expansion in the in-process indexer.
 - **Macro-expansion attribution gap.** `#[tokio::main]` callers of `tokio::spawn` route through expanded async blocks (kind=Local), not back to source-level `main()`. Currently `tokio.toml` asserts call-edge volume instead. May be a rust-analyzer SCIP limitation; revisit with smaller hand-written cases when convenient.
 - **No runtime auto-fallback when in-proc fails.** If `load_workspace_at` errors at runtime, we surface the error rather than falling through to the binary indexer. Rare in practice (toolchain drift, OOM); revisit if it bites.
 - **Warm incremental can't pick up new files outside existing source roots.** `Vfs::set_file_contents` auto-allocates a `FileId` for unseen paths, but rust-analyzer's source-root partition is set once during `load_workspace_at` and not re-derived on incremental sync. New `.rs` files inside an existing crate's `src/` directory work (they fall under the crate's source root), but a file that would create a new crate or move outside any source root would be silently dropped on the warm path. Falls back to cold load when `Cargo.toml`/`Cargo.lock` change; revisit if users hit the in-between case.

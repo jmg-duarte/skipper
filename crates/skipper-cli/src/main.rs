@@ -124,6 +124,11 @@ async fn run_index(workspace: PathBuf, mode: IndexMode) -> Result<()> {
 
     let staging = skipper_store::Store::open_staging(&db_path)?;
     skipper_scip::ingest(&scip_path, &staging, &*indexer)?;
+    // Persist workspace root so `skipper_context` can resolve relative file
+    // paths back to disk even when `skipper serve` runs without `--watch`.
+    if let Some(ws) = workspace.to_str() {
+        staging.set_meta("workspace_root", ws)?;
+    }
     let nodes = staging.node_count()?;
     let edges = staging.edge_count()?;
     staging.commit_swap(&db_path)?;

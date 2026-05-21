@@ -109,17 +109,27 @@ fn build_with(name: &str, indexer: &dyn Indexer) -> Result<FixtureStore> {
     let store = Store::open(&db_path)?;
     store.clear()?;
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let scip_path = rt
-        .block_on(indexer.index(&fixture, &cache_dir))
-        .with_context(|| {
-            format!(
-                "indexing fixture {name} with {:?} failed",
-                indexer.name()
-            )
-        })?;
+    // Reuse a cached `index.scip` from a prior run if one is still on disk —
+    // re-running rust-analyzer takes ~30s per fixture, while a re-ingest is
+    // sub-second. To pick up ingest-code changes, drop just the `skipper.db`
+    // files under `target/skipper-fixtures/`; the SCIP stays fresh enough.
+    // Force a rust-analyzer re-run with `SKIPPER_FIXTURE_REFRESH=1`.
+    let cached_scip = cache_dir.join("index.scip");
+    let refresh = std::env::var("SKIPPER_FIXTURE_REFRESH").is_ok();
+    let scip_path = if cached_scip.is_file() && !refresh {
+        cached_scip
+    } else {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(indexer.index(&fixture, &cache_dir))
+            .with_context(|| {
+                format!(
+                    "indexing fixture {name} with {:?} failed",
+                    indexer.name()
+                )
+            })?
+    };
 
     skipper_scip::ingest(&scip_path, &store, indexer)
         .with_context(|| format!("ingesting SCIP for {name} failed"))?;
@@ -162,6 +172,10 @@ pub struct Expected {
     pub callers: Vec<EdgesAssertion>,
     #[serde(default)]
     pub callees: Vec<EdgesAssertion>,
+    #[serde(default)]
+    pub impact: Vec<ImpactAssertion>,
+    #[serde(default)]
+    pub context: Vec<ContextAssertion>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -194,6 +208,28 @@ pub struct EdgesAssertion {
     /// Substring that must appear in at least one edge's src/dst symbol.
     #[serde(default)]
     pub must_include_symbol_containing: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ImpactAssertion {
+    pub symbol: String,
+    #[serde(default)]
+    pub depth: Option<u32>,
+    #[serde(default)]
+    pub min_count: Option<usize>,
+    /// Substring that must appear in at least one impacted symbol.
+    #[serde(default)]
+    pub must_include_symbol_containing: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ContextAssertion {
+    pub task: String,
+    #[serde(default)]
+    pub max_nodes: Option<usize>,
+    /// Substrings that must all appear in the rendered markdown.
+    #[serde(default)]
+    pub must_contain: Vec<String>,
 }
 
 pub fn load_expected(fixture_name: &str) -> Expected {
@@ -307,6 +343,53 @@ pub fn run_expected(name: &str, store: &Store, expected: &Expected) {
 
     failures.extend(traverse(&expected.callers, "callers"));
     failures.extend(traverse(&expected.callees, "callees"));
+
+    for a in &expected.impact {
+        let depth = a.depth.unwrap_or(3);
+        let impacted = match store.impact_radius(&a.symbol, depth) {
+            Ok(v) => v,
+            Err(e) => {
+                failures.push(format!("impact({:?}): errored: {e}", a.symbol));
+                continue;
+            }
+        };
+        if let Some(min) = a.min_count
+            && impacted.len() < min
+        {
+            failures.push(format!(
+                "impact({:?}, depth={depth}): got {} symbols, need at least {min}",
+                a.symbol,
+                impacted.len()
+            ));
+        }
+        if let Some(needle) = &a.must_include_symbol_containing
+            && !impacted.iter().any(|s| s.contains(needle))
+        {
+            failures.push(format!(
+                "impact({:?}): no symbol contains {:?}",
+                a.symbol, needle
+            ));
+        }
+    }
+
+    for a in &expected.context {
+        let max_nodes = a.max_nodes.unwrap_or(8);
+        let md = match store.build_context(&a.task, max_nodes, None) {
+            Ok(s) => s,
+            Err(e) => {
+                failures.push(format!("context({:?}): errored: {e}", a.task));
+                continue;
+            }
+        };
+        for needle in &a.must_contain {
+            if !md.contains(needle) {
+                failures.push(format!(
+                    "context({:?}): rendered markdown missing {:?}",
+                    a.task, needle
+                ));
+            }
+        }
+    }
 
     if !failures.is_empty() {
         panic!(
