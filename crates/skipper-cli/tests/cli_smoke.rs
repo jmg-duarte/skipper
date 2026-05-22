@@ -18,8 +18,8 @@ fn help_lists_all_subcommands() {
         .assert()
         .success()
         .stdout(predicate::str::contains("index"))
-        .stdout(predicate::str::contains("sync"))
-        .stdout(predicate::str::contains("query"))
+        .stdout(predicate::str::contains("reindex"))
+        .stdout(predicate::str::contains("search"))
         .stdout(predicate::str::contains("serve"));
 }
 
@@ -41,12 +41,12 @@ fn unknown_subcommand_fails() {
 fn query_limit_out_of_range_rejected() {
     // value_parser!(u32).range(1..=100) must reject 0 and 1000.
     bin()
-        .args(["query", "foo", "--limit", "0"])
+        .args(["search", "foo", "--limit", "0"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("not in range").or(predicate::str::contains("invalid")));
     bin()
-        .args(["query", "foo", "--limit", "1000"])
+        .args(["search", "foo", "--limit", "1000"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("not in range").or(predicate::str::contains("invalid")));
@@ -64,7 +64,7 @@ fn query_unopenable_db_reports_error_not_panic() {
 
     bin()
         .args([
-            "query",
+            "search",
             "foo",
             "--db",
             dir_path.to_str().unwrap(),

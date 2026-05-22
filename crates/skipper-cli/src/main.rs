@@ -46,12 +46,12 @@ enum Commands {
     /// v1: equivalent to `index` since the default `index_incremental` impl
     /// re-runs the full indexer. The atomic swap means it's safe to call
     /// while `skipper serve` is running.
-    Sync {
+    Reindex {
         #[command(flatten)]
         workspace: WorkspaceArg,
     },
-    /// Search the index with a text query
-    Query {
+    /// Search the index for symbols by name (matches the `skipper_search` MCP tool)
+    Search {
         text: String,
         #[command(flatten)]
         db: DbArg,
@@ -84,8 +84,8 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Index { workspace } => run_index(workspace.path, IndexMode::Full).await,
-        Commands::Sync { workspace } => run_index(workspace.path, IndexMode::Incremental).await,
-        Commands::Query { text, db, limit } => cmd_query(text, db.db, limit as usize),
+        Commands::Reindex { workspace } => run_index(workspace.path, IndexMode::Incremental).await,
+        Commands::Search { text, db, limit } => cmd_search(text, db.db, limit as usize),
         Commands::Serve {
             db,
             watch,
@@ -211,7 +211,7 @@ fn resolve_watch(db: &std::path::Path, explicit: Option<PathBuf>, no_watch: bool
     }
 }
 
-fn cmd_query(text: String, db: PathBuf, limit: usize) -> Result<()> {
+fn cmd_search(text: String, db: PathBuf, limit: usize) -> Result<()> {
     let store = skipper_store::Store::open_or_init(&db)
         .with_context(|| format!("failed to open {}", db.display()))?;
     let nodes = store.search(&text, limit)?;
