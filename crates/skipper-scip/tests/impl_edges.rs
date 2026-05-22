@@ -55,7 +55,7 @@ fn serde_impl_edges_synthesized() {
         dir.path().join("serde.db")
     };
     let _ = std::fs::remove_file(&db_path);
-    let store = Store::open(&db_path).unwrap();
+    let store = Store::open_or_init(&db_path).unwrap();
     let fixture_root = serde_fixture_root();
     // Pass the serde fixture root so the derive-scan pass can read source
     // files alongside the cached SCIP and synthesize `#[derive(Trait)]` IMPL

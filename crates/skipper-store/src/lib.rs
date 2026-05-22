@@ -108,7 +108,7 @@ impl<'a> From<&'a Edge> for EdgeRef<'a> {
 }
 
 impl Store {
-    pub fn open(path: &Path) -> Result<Self> {
+    pub fn open_or_init(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         // cache_size is given in KiB when negative, so -65536 = 64 MiB (up
         // from the implicit 40 MiB at 10 000 4-KiB pages); helps the
@@ -146,7 +146,7 @@ impl Store {
     /// lock on `<target>.lock` for the lifetime of the returned `Store`.
     ///
     /// Any prior staging file is removed first (including WAL/SHM sidecars).
-    /// Writes go into the staging DB until you call [`Store::commit_swap`] to
+    /// Writes go into the staging DB until you call [`Store::swap_into_place`] to
     /// atomically replace `target`. The lock serializes concurrent writers
     /// (e.g. `skipper sync` racing the MCP server's watcher), preventing two
     /// writers from clobbering each other's staging file.
@@ -175,7 +175,7 @@ impl Store {
         }
         let lock = acquire_lock(target, blocking)?;
         remove_db_files(&staging)?;
-        let mut store = Self::open(&staging)?;
+        let mut store = Self::open_or_init(&staging)?;
         store._lock = Some(lock);
         Ok(store)
     }
@@ -191,7 +191,7 @@ impl Store {
     /// `drop(self)` (which releases the lock) and the rename would wipe the
     /// staging `.tmp` file via `remove_db_files` and the rename would fail
     /// with `ENOENT`.
-    pub fn commit_swap(mut self, target: &Path) -> Result<()> {
+    pub fn swap_into_place(mut self, target: &Path) -> Result<()> {
         let staging_path = self.path.clone();
         let lock = self._lock.take();
         // Drop the SQLite connection (and the now-empty Store) to flush the
@@ -608,7 +608,7 @@ pub fn staging_path(target: &Path) -> PathBuf {
 /// Path of the sibling lockfile used to serialize writers.
 ///
 /// We don't lock the live DB itself because:
-/// 1. `commit_swap` renames a fresh inode into place; `flock` binds to the
+/// 1. `swap_into_place` renames a fresh inode into place; `flock` binds to the
 ///    inode, so a second writer arriving after the rename would acquire a
 ///    *different* lock on the new inode and race past.
 /// 2. On Windows, `File::lock` uses `LockFileEx` over the entire file, which
@@ -719,24 +719,24 @@ mod tests {
     }
 
     #[test]
-    fn commit_swap_replaces_target_atomically() {
+    fn swap_into_place_replaces_target_atomically() {
         let dir = tempdir().unwrap();
         let target = dir.path().join("skipper.db");
 
         // Seed the live DB with an old node.
         {
-            let live = Store::open(&target).unwrap();
+            let live = Store::open_or_init(&target).unwrap();
             live.upsert_node(&sample_node("old::node")).unwrap();
         }
 
         // Stage new content and swap.
         let staging = Store::open_staging(&target).unwrap();
         staging.upsert_node(&sample_node("new::node")).unwrap();
-        staging.commit_swap(&target).unwrap();
+        staging.swap_into_place(&target).unwrap();
 
         // Staging path is gone; target has the new data.
         assert!(!staging_path(&target).exists());
-        let reopened = Store::open(&target).unwrap();
+        let reopened = Store::open_or_init(&target).unwrap();
         assert!(reopened.node("new::node").unwrap().is_some());
         assert!(reopened.node("old::node").unwrap().is_none());
     }
@@ -787,9 +787,9 @@ mod tests {
         let target = dir.path().join("skipper.db");
 
         let staging = Store::open_staging(&target).unwrap();
-        staging.commit_swap(&target).unwrap();
+        staging.swap_into_place(&target).unwrap();
 
-        // Lock should be released after commit_swap consumed the staging Store.
+        // Lock should be released after swap_into_place consumed the staging Store.
         let second = Store::try_open_staging(&target).unwrap();
         assert!(second.is_some());
     }
@@ -810,7 +810,7 @@ mod tests {
     #[test]
     fn build_context_renders_top_matches_with_snippets() {
         let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("ctx.db")).unwrap();
+        let store = Store::open_or_init(&dir.path().join("ctx.db")).unwrap();
 
         // Set up two source files; the test workspace root is `dir.path()`.
         let src_dir = dir.path().join("src");
@@ -877,7 +877,7 @@ mod tests {
     #[test]
     fn build_context_empty_query() {
         let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("e.db")).unwrap();
+        let store = Store::open_or_init(&dir.path().join("e.db")).unwrap();
         let md = store.build_context("nothing_matches_here", 5, None).unwrap();
         assert!(md.contains("No matching symbols found"));
     }
@@ -885,7 +885,7 @@ mod tests {
     #[test]
     fn search_handles_fts5_special_chars() {
         let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("s.db")).unwrap();
+        let store = Store::open_or_init(&dir.path().join("s.db")).unwrap();
         store.upsert_node(&sample_node("crate::weird::foo")).unwrap();
 
         // Each of these would break unescaped FTS5 MATCH parsing.
@@ -903,7 +903,7 @@ mod tests {
     #[test]
     fn search_matches_documentation_and_signature() {
         let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("ftsdoc.db")).unwrap();
+        let store = Store::open_or_init(&dir.path().join("ftsdoc.db")).unwrap();
         let mut n = sample_node("crate::oblique");
         n.name = "do_thing".into();
         n.signature = Some("fn do_thing(retries: u32)".into());
@@ -922,7 +922,7 @@ mod tests {
     #[test]
     fn search_empty_query_returns_empty() {
         let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("e.db")).unwrap();
+        let store = Store::open_or_init(&dir.path().join("e.db")).unwrap();
         assert!(store.search("", 10).unwrap().is_empty());
         assert!(store.search("   ", 10).unwrap().is_empty());
     }
@@ -930,7 +930,7 @@ mod tests {
     #[test]
     fn meta_roundtrip() {
         let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("m.db")).unwrap();
+        let store = Store::open_or_init(&dir.path().join("m.db")).unwrap();
         assert_eq!(store.get_meta("workspace_root").unwrap(), None);
         store.set_meta("workspace_root", "/abs/path").unwrap();
         assert_eq!(
@@ -948,7 +948,7 @@ mod tests {
     #[test]
     fn impact_radius_traverses_both_call_and_impl_edges() {
         let dir = tempdir().unwrap();
-        let store = Store::open(&dir.path().join("impact.db")).unwrap();
+        let store = Store::open_or_init(&dir.path().join("impact.db")).unwrap();
 
         // Graph: caller -call-> Trait,  ImplA -impl-> Trait,  outer -call-> ImplA
         //
@@ -1011,7 +1011,7 @@ mod tests {
         );
 
         // Releasing the first writer should unblock the second.
-        staging1.commit_swap(&target).unwrap();
+        staging1.swap_into_place(&target).unwrap();
 
         let (elapsed, _staging2) = t2.join().unwrap();
         assert!(

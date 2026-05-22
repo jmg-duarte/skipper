@@ -71,7 +71,7 @@ fn bench_ingest(c: &mut Criterion) {
                 b.iter_batched(
                     || {
                         let tmp = tempfile::tempdir().unwrap();
-                        let store = Store::open(&tmp.path().join("skipper.db")).unwrap();
+                        let store = Store::open_or_init(&tmp.path().join("skipper.db")).unwrap();
                         (tmp, store)
                     },
                     |(_tmp, store)| {

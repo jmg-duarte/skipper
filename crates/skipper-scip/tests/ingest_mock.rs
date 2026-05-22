@@ -35,7 +35,7 @@ impl Indexer for MockIndexer {
 #[tokio::test]
 async fn ingest_through_mock_indexer_populates_store() {
     let dir = tempdir().unwrap();
-    let store = Store::open(&dir.path().join("test.db")).unwrap();
+    let store = Store::open_or_init(&dir.path().join("test.db")).unwrap();
 
     let indexer = MockIndexer;
     let scip_path = indexer

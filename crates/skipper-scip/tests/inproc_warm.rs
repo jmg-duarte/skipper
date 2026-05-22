@@ -173,7 +173,7 @@ fn ingest_into_store(
     db_path: &Path,
     workspace: &Path,
 ) -> Store {
-    let store = Store::open(db_path).expect("open store");
+    let store = Store::open_or_init(db_path).expect("open store");
     store.clear().expect("clear store");
     skipper_scip::ingest_with_root(scip_path, &store, indexer.name(), Some(workspace))
         .expect("ingest scip");

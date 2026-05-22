@@ -179,11 +179,11 @@ async fn run_index(workspace: PathBuf, mode: IndexMode) -> Result<()> {
     }
     let nodes = staging.node_count()?;
     let edges = staging.edge_count()?;
-    // Last safe interrupt point: once commit_swap starts, the rename is
+    // Last safe interrupt point: once swap_into_place starts, the rename is
     // atomic at the filesystem level, so we run it without interruption
     // checks. A second Ctrl-C still force-exits via install_interrupt_flag.
     check_interrupted(&interrupted)?;
-    staging.commit_swap(&db_path)?;
+    staging.swap_into_place(&db_path)?;
 
     eprintln!(
         "indexed {nodes} nodes, {edges} edges → {}",
@@ -212,7 +212,7 @@ fn resolve_watch(db: &std::path::Path, explicit: Option<PathBuf>, no_watch: bool
 }
 
 fn cmd_query(text: String, db: PathBuf, limit: usize) -> Result<()> {
-    let store = skipper_store::Store::open(&db)
+    let store = skipper_store::Store::open_or_init(&db)
         .with_context(|| format!("failed to open {}", db.display()))?;
     let nodes = store.search(&text, limit)?;
     if nodes.is_empty() {

@@ -100,13 +100,13 @@ fn build_with(name: &str, indexer: &dyn Indexer) -> Result<FixtureStore> {
     let db_path = cache_dir.join("skipper.db");
 
     if db_path.exists() {
-        let store = Store::open(&db_path)?;
+        let store = Store::open_or_init(&db_path)?;
         if store.node_count().unwrap_or(0) > 0 {
             return Ok(FixtureStore(Mutex::new(store)));
         }
     }
 
-    let store = Store::open(&db_path)?;
+    let store = Store::open_or_init(&db_path)?;
     store.clear()?;
 
     // Reuse a cached `index.scip` from a prior run if one is still on disk —

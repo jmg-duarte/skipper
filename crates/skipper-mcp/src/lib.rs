@@ -229,7 +229,7 @@ fn clamp_depth(depth: Option<u32>) -> u32 {
 /// handler must not be allowed to take down the entire server; readers don't
 /// rely on the inner state being half-modified because individual handlers
 /// don't mutate the store directly (the watcher does, atomically, by
-/// commit_swap and replacing the inner Store).
+/// swap_into_place and replacing the inner Store).
 fn lock_store(store: &Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
     store.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -257,7 +257,7 @@ fn format_edges(edges: &[skipper_store::Edge]) -> String {
 impl ServerHandler for SkipperServer {}
 
 pub async fn run(db_path: &Path, watch: WatchConfig) -> Result<()> {
-    let store = Store::open(db_path)?;
+    let store = Store::open_or_init(db_path)?;
     let server = SkipperServer::new(store);
 
     let _watcher = match watch {

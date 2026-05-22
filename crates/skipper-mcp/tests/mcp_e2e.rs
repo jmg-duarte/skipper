@@ -26,7 +26,7 @@ fn assert_success(result: &CallToolResult) -> &str {
 
 fn make_test_store() -> (tempfile::TempDir, Store) {
     let dir = tempdir().unwrap();
-    let store = Store::open(&dir.path().join("test.db")).unwrap();
+    let store = Store::open_or_init(&dir.path().join("test.db")).unwrap();
 
     store
         .upsert_node(&Node {

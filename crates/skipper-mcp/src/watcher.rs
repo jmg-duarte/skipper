@@ -287,13 +287,13 @@ async fn sync_once(
     let nodes = staging.node_count().unwrap_or(0);
     let edges = staging.edge_count().unwrap_or(0);
     staging
-        .commit_swap(db_path)
-        .context("committing staging swap")?;
+        .swap_into_place(db_path)
+        .context("swapping staging into place")?;
 
     // Reopen the live store inside the running MCP server so subsequent
     // queries see the freshly-swapped DB. Recover from a poisoned mutex
     // rather than crashing the watcher.
-    let new_store = Store::open(db_path).context("reopening live store")?;
+    let new_store = Store::open_or_init(db_path).context("reopening live store")?;
     *store_handle
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = new_store;
