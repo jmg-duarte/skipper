@@ -1,8 +1,8 @@
 mod indexer;
 pub use indexer::Indexer;
 
-#[cfg(feature = "rust-analyzer")]
-pub mod rust_analyzer;
+#[cfg(feature = "ra-binary")]
+pub mod ra_binary;
 
 #[cfg(feature = "ra-inproc")]
 pub mod ra_inproc;
@@ -15,7 +15,7 @@ pub fn registry() -> Vec<Box<dyn Indexer>> {
     let mut out: Vec<Box<dyn Indexer>> = Vec::new();
     #[cfg(feature = "ra-inproc")]
     out.push(Box::new(ra_inproc::RustAnalyzerInprocIndexer::default()));
-    #[cfg(feature = "rust-analyzer")]
-    out.push(Box::new(rust_analyzer::RustAnalyzerIndexer));
+    #[cfg(feature = "ra-binary")]
+    out.push(Box::new(ra_binary::RustAnalyzerBinaryIndexer));
     out
 }

@@ -45,8 +45,8 @@ pub struct RustAnalyzerInprocIndexer {
     ///
     /// Disable runtime fallback via `SKIPPER_RA_INPROC_NO_FALLBACK=1` when
     /// debugging in-proc errors (otherwise the binary fallback masks them).
-    #[cfg(feature = "rust-analyzer")]
-    fallback: crate::rust_analyzer::RustAnalyzerIndexer,
+    #[cfg(feature = "ra-binary")]
+    fallback: crate::ra_binary::RustAnalyzerBinaryIndexer,
 }
 
 impl Default for RustAnalyzerInprocIndexer {
@@ -54,8 +54,8 @@ impl Default for RustAnalyzerInprocIndexer {
         Self {
             state: Arc::new(Mutex::new(None)),
             cold_loads: Arc::new(AtomicU64::new(0)),
-            #[cfg(feature = "rust-analyzer")]
-            fallback: crate::rust_analyzer::RustAnalyzerIndexer,
+            #[cfg(feature = "ra-binary")]
+            fallback: crate::ra_binary::RustAnalyzerBinaryIndexer,
         }
     }
 }
@@ -86,7 +86,7 @@ struct InprocState {
 #[async_trait]
 impl Indexer for RustAnalyzerInprocIndexer {
     fn name(&self) -> &'static str {
-        "rust-analyzer (in-process)"
+        "rust-analyzer/inproc"
     }
 
     fn detect(&self, workspace: &Path) -> bool {
@@ -179,7 +179,7 @@ impl RustAnalyzerInprocIndexer {
         if Self::fallback_disabled() || !is_recoverable_load_error(&err) {
             return Err(err);
         }
-        #[cfg(feature = "rust-analyzer")]
+        #[cfg(feature = "ra-binary")]
         {
             warn!(
                 "ra-inproc workspace load failed: {err:#}. \
@@ -191,7 +191,7 @@ impl RustAnalyzerInprocIndexer {
             *self.state.lock().expect("ra-inproc state mutex poisoned") = None;
             return self.fallback.index(workspace, out_dir).await;
         }
-        #[cfg(not(feature = "rust-analyzer"))]
+        #[cfg(not(feature = "ra-binary"))]
         {
             let _ = (workspace, out_dir);
             Err(err)

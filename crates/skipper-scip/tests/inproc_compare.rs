@@ -30,8 +30,8 @@ mod common;
 
 use common::{FixtureStore, indexed_with, load_expected, run_expected};
 
-const BINARY_NAME: &str = "rust-analyzer";
-const INPROC_NAME: &str = "rust-analyzer (in-process)";
+const BINARY_NAME: &str = "rust-analyzer/binary";
+const INPROC_NAME: &str = "rust-analyzer/inproc";
 /// Allowed proportional drift between the two indexers' row counts. See
 /// the module doc-comment for how this was chosen.
 const TOLERANCE: f64 = 0.05;

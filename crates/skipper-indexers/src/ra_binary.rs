@@ -5,12 +5,12 @@ use async_trait::async_trait;
 use crate::Indexer;
 use tracing::info;
 
-pub struct RustAnalyzerIndexer;
+pub struct RustAnalyzerBinaryIndexer;
 
 #[async_trait]
-impl Indexer for RustAnalyzerIndexer {
+impl Indexer for RustAnalyzerBinaryIndexer {
     fn name(&self) -> &'static str {
-        "rust-analyzer"
+        "rust-analyzer/binary"
     }
 
     fn detect(&self, workspace: &Path) -> bool {

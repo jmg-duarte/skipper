@@ -2,11 +2,11 @@ use std::path::{Path, PathBuf};
 
 #[async_trait::async_trait]
 pub trait Indexer: Send + Sync {
-    /// Stable identifier, e.g. "rust-analyzer".
+    /// Stable identifier, e.g. "rust-analyzer/binary".
     fn name(&self) -> &'static str;
 
     /// Does this workspace look like something I can index?
-    /// e.g. RustAnalyzerIndexer checks for `Cargo.toml`.
+    /// e.g. `RustAnalyzerBinaryIndexer` checks for `Cargo.toml`.
     fn detect(&self, workspace: &Path) -> bool;
 
     /// File extensions this indexer claims. Used by the watcher

@@ -10,8 +10,9 @@ name = "skipper"
 path = "src/main.rs"
 
 [features]
-default = ["rust-analyzer"]
-rust-analyzer = ["skipper-indexers/rust-analyzer"]
+default = ["ra-binary"]
+# Binary `rust-analyzer scip` subprocess indexer.
+ra-binary = ["skipper-indexers/ra-binary"]
 # In-process ra_ap_* indexer with warm incremental sync. See
 # crates/skipper-indexers for the trade-offs; in short, heavier build,
 # sub-second incremental re-index after the first cold load.
