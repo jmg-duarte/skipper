@@ -393,10 +393,18 @@ fn incremental_blocking(
         }
     }
 
-    if applied_any {
-        st.host.apply_change(change);
+    if !applied_any {
+        // No vfs changes after canonicalization: the watcher fired but
+        // nothing rust-analyzer cares about actually moved. Re-emitting
+        // would just rewrite the prior SCIP byte-for-byte.
+        info!(
+            "ra-inproc: warm incremental sync no-op ({} files) in {:?}",
+            changed.len(),
+            start.elapsed()
+        );
+        return Ok(out_dir.join("index.scip"));
     }
-
+    st.host.apply_change(change);
     let scip_path = emit_scip(&st.host, &st.vfs, &st.workspace, out_dir)?;
     info!(
         "ra-inproc: warm incremental sync ({} files) in {:?}",
