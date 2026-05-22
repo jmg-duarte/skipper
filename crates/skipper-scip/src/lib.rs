@@ -4,7 +4,7 @@ use std::path::Path;
 use anyhow::Result;
 use protobuf::{Enum, Message};
 use scip::types::{Index, SymbolInformation};
-use skipper_store::{Edge, Node, Store};
+use skipper_store::{EdgeRef, NodeRef, Store};
 use tracing::debug;
 
 const KIND_CALL: i32 = 0;
@@ -102,18 +102,18 @@ fn ingest_index(
                     debug!(symbol = occ.symbol.as_str(), len = occ.range.len(), "malformed SCIP range, skipping node");
                     continue;
                 };
-                store.upsert_node(&Node {
-                    symbol: occ.symbol.clone(),
+                store.upsert_node(NodeRef {
+                    symbol: &occ.symbol,
                     kind,
-                    name: name.to_owned(),
-                    file: doc.relative_path.clone(),
+                    name,
+                    file: &doc.relative_path,
                     start_line: sl,
                     start_col: sc,
                     end_line: el,
                     end_col: ec,
-                    signature,
-                    documentation,
-                    indexer: indexer.to_owned(),
+                    signature: signature.as_deref(),
+                    documentation: documentation.as_deref(),
+                    indexer,
                 })?;
             } else if occ.symbol_roles & ROLE_IMPORT == 0 {
                 // Emit a call edge: enclosing_def → this symbol.
@@ -131,11 +131,11 @@ fn ingest_index(
                 {
                     let src = resolve_to_nonlocal(enc, &sym_info);
                     if src != occ.symbol.as_str() && !scip::symbol::is_local_symbol(src) {
-                        store.upsert_edge(&Edge {
-                            src: src.to_owned(),
-                            dst: occ.symbol.clone(),
+                        store.upsert_edge(EdgeRef {
+                            src,
+                            dst: &occ.symbol,
                             kind: KIND_CALL,
-                            file: Some(doc.relative_path.clone()),
+                            file: Some(&doc.relative_path),
                             line: Some(ref_line),
                         })?;
                     }
@@ -157,9 +157,9 @@ fn ingest_index(
                 .into_iter()
                 .flatten()
                 {
-                    store.upsert_edge(&Edge {
-                        src: si.symbol.clone(),
-                        dst: rel.symbol.clone(),
+                    store.upsert_edge(EdgeRef {
+                        src: &si.symbol,
+                        dst: &rel.symbol,
                         kind: k,
                         file: None,
                         line: None,
@@ -183,9 +183,9 @@ fn ingest_index(
             .into_iter()
             .flatten()
             {
-                store.upsert_edge(&Edge {
-                    src: ext.symbol.clone(),
-                    dst: rel.symbol.clone(),
+                store.upsert_edge(EdgeRef {
+                    src: &ext.symbol,
+                    dst: &rel.symbol,
                     kind: k,
                     file: None,
                     line: None,
@@ -418,9 +418,9 @@ fn synthesize_derive_impl_edges(
                 if !seen.insert(key) {
                     continue;
                 }
-                store.upsert_edge(&Edge {
-                    src: type_sym.to_owned(),
-                    dst: trait_sym.to_owned(),
+                store.upsert_edge(EdgeRef {
+                    src: type_sym,
+                    dst: trait_sym,
                     kind: KIND_IMPL,
                     file: None,
                     line: None,
@@ -522,9 +522,9 @@ fn synthesize_impl_edges(
             continue;
         }
 
-        store.upsert_edge(&Edge {
-            src: x_sym.to_owned(),
-            dst: t_sym.to_owned(),
+        store.upsert_edge(EdgeRef {
+            src: x_sym,
+            dst: t_sym,
             kind: KIND_IMPL,
             file: None,
             line: None,

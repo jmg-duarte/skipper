@@ -52,6 +52,61 @@ pub struct Edge {
     pub line: Option<i32>,
 }
 
+/// Borrowed view of `Node` for the write path. Lets `upsert_node` accept
+/// callers' `&str` slices without allocating an owned `Node`.
+pub struct NodeRef<'a> {
+    pub symbol: &'a str,
+    pub kind: i32,
+    pub name: &'a str,
+    pub file: &'a str,
+    pub start_line: i32,
+    pub start_col: i32,
+    pub end_line: i32,
+    pub end_col: i32,
+    pub signature: Option<&'a str>,
+    pub documentation: Option<&'a str>,
+    pub indexer: &'a str,
+}
+
+impl<'a> From<&'a Node> for NodeRef<'a> {
+    fn from(n: &'a Node) -> Self {
+        Self {
+            symbol: &n.symbol,
+            kind: n.kind,
+            name: &n.name,
+            file: &n.file,
+            start_line: n.start_line,
+            start_col: n.start_col,
+            end_line: n.end_line,
+            end_col: n.end_col,
+            signature: n.signature.as_deref(),
+            documentation: n.documentation.as_deref(),
+            indexer: &n.indexer,
+        }
+    }
+}
+
+/// Borrowed view of `Edge` for the write path.
+pub struct EdgeRef<'a> {
+    pub src: &'a str,
+    pub dst: &'a str,
+    pub kind: i32,
+    pub file: Option<&'a str>,
+    pub line: Option<i32>,
+}
+
+impl<'a> From<&'a Edge> for EdgeRef<'a> {
+    fn from(e: &'a Edge) -> Self {
+        Self {
+            src: &e.src,
+            dst: &e.dst,
+            kind: e.kind,
+            file: e.file.as_deref(),
+            line: e.line,
+        }
+    }
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
@@ -206,7 +261,8 @@ impl Store {
         Ok(())
     }
 
-    pub fn upsert_node(&self, n: &Node) -> Result<()> {
+    pub fn upsert_node<'a>(&self, node: impl Into<NodeRef<'a>>) -> Result<()> {
+        let n = node.into();
         let mut stmt = self.conn.prepare_cached(
             "INSERT OR REPLACE INTO nodes \
              (symbol, kind, name, file, start_line, start_col, end_line, end_col, signature, documentation, indexer) \
@@ -220,7 +276,8 @@ impl Store {
         Ok(())
     }
 
-    pub fn upsert_edge(&self, e: &Edge) -> Result<()> {
+    pub fn upsert_edge<'a>(&self, edge: impl Into<EdgeRef<'a>>) -> Result<()> {
+        let e = edge.into();
         let mut stmt = self.conn.prepare_cached(
             "INSERT OR IGNORE INTO edges (src, dst, kind, file, line) VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
@@ -228,7 +285,7 @@ impl Store {
             e.src,
             e.dst,
             e.kind,
-            e.file.as_deref().unwrap_or(""),
+            e.file.unwrap_or(""),
             e.line.unwrap_or(-1)
         ])?;
         Ok(())
