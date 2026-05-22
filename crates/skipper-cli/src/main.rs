@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use skipper_mcp::WatchConfig;
 use tracing_subscriber::EnvFilter;
 
@@ -18,13 +18,28 @@ struct Cli {
     command: Commands,
 }
 
+/// Workspace path shared by subcommands that run the indexer.
+#[derive(Args)]
+struct WorkspaceArg {
+    /// Path to the workspace root (must contain Cargo.toml)
+    #[arg(default_value = ".")]
+    path: PathBuf,
+}
+
+/// `--db` flag shared by subcommands that read an existing index.
+#[derive(Args)]
+struct DbArg {
+    /// Path to the skipper.db file
+    #[arg(long, default_value = ".skipper/skipper.db")]
+    db: PathBuf,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Index a Rust workspace into .skipper/skipper.db
     Index {
-        /// Path to the workspace root (must contain Cargo.toml)
-        #[arg(default_value = ".")]
-        path: PathBuf,
+        #[command(flatten)]
+        workspace: WorkspaceArg,
     },
     /// Re-run the indexer and atomically swap the DB.
     ///
@@ -32,25 +47,22 @@ enum Commands {
     /// re-runs the full indexer. The atomic swap means it's safe to call
     /// while `skipper serve` is running.
     Sync {
-        /// Path to the workspace root (must contain Cargo.toml)
-        #[arg(default_value = ".")]
-        path: PathBuf,
+        #[command(flatten)]
+        workspace: WorkspaceArg,
     },
     /// Search the index with a text query
     Query {
         text: String,
-        /// Path to the skipper.db file
-        #[arg(long, default_value = ".skipper/skipper.db")]
-        db: PathBuf,
+        #[command(flatten)]
+        db: DbArg,
         /// Maximum number of results
         #[arg(short, long, default_value_t = 20)]
         limit: usize,
     },
     /// Start the MCP server (stdio transport)
     Serve {
-        /// Path to the skipper.db file
-        #[arg(long, default_value = ".skipper/skipper.db")]
-        db: PathBuf,
+        #[command(flatten)]
+        db: DbArg,
         /// Workspace to watch for changes (overrides the path derived from
         /// `--db`). If neither is set and `--db` looks like
         /// `<ws>/.skipper/skipper.db`, the workspace is derived from `<ws>`.
@@ -71,16 +83,16 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     match cli.command {
-        Commands::Index { path } => run_index(path, IndexMode::Full).await,
-        Commands::Sync { path } => run_index(path, IndexMode::Incremental).await,
-        Commands::Query { text, db, limit } => cmd_query(text, db, limit),
+        Commands::Index { workspace } => run_index(workspace.path, IndexMode::Full).await,
+        Commands::Sync { workspace } => run_index(workspace.path, IndexMode::Incremental).await,
+        Commands::Query { text, db, limit } => cmd_query(text, db.db, limit),
         Commands::Serve {
             db,
             watch,
             no_watch,
         } => {
-            let watch = resolve_watch(&db, watch, no_watch);
-            skipper_mcp::run(&db, watch).await
+            let watch = resolve_watch(&db.db, watch, no_watch);
+            skipper_mcp::run(&db.db, watch).await
         }
     }
 }
