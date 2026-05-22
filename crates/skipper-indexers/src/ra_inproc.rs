@@ -552,12 +552,7 @@ fn emit_scip(host: &AnalysisHost, vfs: &Vfs, root: &AbsPathBuf, out_dir: &Path) 
         for (text_range, id) in tokens.into_iter() {
             let token = si.tokens.get(id).unwrap();
 
-            let Some(TokenSymbols {
-                symbol,
-                enclosing_symbol,
-                is_inherent_impl,
-            }) = symbol_generator.token_symbols(id, token)
-            else {
+            let Some(ts) = symbol_generator.token_symbols(id, token) else {
                 continue;
             };
 
@@ -567,21 +562,28 @@ fn emit_scip(host: &AnalysisHost, vfs: &Vfs, root: &AbsPathBuf, out_dir: &Path) 
             };
             if is_defined_in_this_document {
                 if token_ids_emitted.insert(id) {
-                    let is_local = symbol.starts_with("local ");
+                    let is_local = scip::symbol::is_local_symbol(&ts.symbol);
                     let already_seen =
-                        !is_local && !nonlocal_symbols_emitted.insert(symbol.clone());
+                        !is_local && !nonlocal_symbols_emitted.insert(ts.symbol.clone());
                     let should_emit = if already_seen {
-                        if is_inherent_impl {
+                        if ts.is_inherent_impl {
                             false
                         } else {
-                            warn!("ra-inproc: duplicate scip symbol {symbol} at {relative_path}");
+                            warn!(
+                                "ra-inproc: duplicate scip symbol {} at {relative_path}",
+                                ts.symbol
+                            );
                             true
                         }
                     } else {
                         true
                     };
                     if should_emit {
-                        symbols.push(compute_symbol_info(symbol.clone(), enclosing_symbol, token));
+                        symbols.push(compute_symbol_info(
+                            ts.symbol.clone(),
+                            ts.enclosing_symbol.clone(),
+                            token,
+                        ));
                     }
                 }
             } else {
@@ -607,7 +609,7 @@ fn emit_scip(host: &AnalysisHost, vfs: &Vfs, root: &AbsPathBuf, out_dir: &Path) 
 
             occurrences.push(scip_types::Occurrence {
                 range: text_range_to_scip_range(line_index, text_range),
-                symbol,
+                symbol: ts.symbol.clone(),
                 symbol_roles,
                 override_documentation: Vec::new(),
                 syntax_kind: Default::default(),
@@ -652,15 +654,14 @@ fn emit_scip(host: &AnalysisHost, vfs: &Vfs, root: &AbsPathBuf, out_dir: &Path) 
         if get_relative_filepath(vfs, root, def_file_id).is_none() {
             continue;
         }
-        let Some(TokenSymbols {
-            symbol,
-            enclosing_symbol,
-            ..
-        }) = symbol_generator.token_symbols(id, token)
-        else {
+        let Some(ts) = symbol_generator.token_symbols(id, token) else {
             continue;
         };
-        external_symbols.push(compute_symbol_info(symbol, enclosing_symbol, token));
+        external_symbols.push(compute_symbol_info(
+            ts.symbol.clone(),
+            ts.enclosing_symbol.clone(),
+            token,
+        ));
     }
 
     let index = scip_types::Index {
@@ -679,7 +680,6 @@ fn emit_scip(host: &AnalysisHost, vfs: &Vfs, root: &AbsPathBuf, out_dir: &Path) 
 
 // -------------------- lifted helpers from rust-analyzer cli/scip.rs --------------------
 
-#[derive(Clone)]
 struct TokenSymbols {
     symbol: String,
     enclosing_symbol: Option<String>,
@@ -697,9 +697,9 @@ impl SymbolGenerator {
         self.local_count = 0;
     }
 
-    fn token_symbols(&mut self, id: TokenId, token: &TokenStaticData) -> Option<TokenSymbols> {
+    fn token_symbols(&mut self, id: TokenId, token: &TokenStaticData) -> Option<&TokenSymbols> {
         let mut local_count = self.local_count;
-        let token_symbols = self
+        let entry = self
             .token_to_symbols
             .entry(id)
             .or_insert_with(|| {
@@ -728,10 +728,9 @@ impl SymbolGenerator {
                         }
                     }
                 })
-            })
-            .clone();
+            });
         self.local_count = local_count;
-        token_symbols
+        entry.as_ref()
     }
 }
 
