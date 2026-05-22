@@ -1,3 +1,32 @@
+# Skipper MCP — prefer it for structural lookups
+
+This repo ships a SCIP-backed code knowledge graph as an MCP server. When the
+server is registered (see `.mcp.json`), the following tools are available:
+
+| Question | Tool |
+|---|---|
+| "Where is X defined?" / "Find symbol named X" | `skipper_search` |
+| "What calls function Y?" | `skipper_callers` |
+| "What does Y call?" | `skipper_callees` |
+| "What would break if I changed Z?" | `skipper_impact` |
+| "Show me Y's signature / source / docstring" | `skipper_node` |
+| "Give me focused context for a task/area" | `skipper_context` |
+| "Is the index healthy?" | `skipper_index_info` |
+
+Rules of thumb:
+
+- Use `skipper_*` for **structural** questions (definition, callers, edges).
+  Use `grep`/`rtk grep` only for **literal-text** matches (string contents,
+  comments, log messages).
+- Trust the results — they come from rust-analyzer's SCIP output. Do not
+  re-verify with grep.
+- `skipper_context` is one call; don't chain `skipper_search` + `skipper_node`
+  when you just need context for an area.
+- The watcher debounces ~500ms behind writes; if you just edited a file,
+  give it a moment before re-querying (or run `skipper reindex`).
+- If `.skipper/skipper.db` is missing, the server returns "not initialized."
+  Run `skipper index .` from the workspace root.
+
 <!-- rtk-instructions v2 -->
 # RTK (Rust Token Killer) - Token-Optimized Commands
 
