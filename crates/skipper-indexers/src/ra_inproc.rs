@@ -4,11 +4,10 @@
 //! `crates/rust-analyzer/src/cli/scip.rs`. When bumping the pinned ra_ap_*
 //! version, re-diff against upstream and pull in any structural changes.
 //!
-//! Unlike the binary indexer in `rust_analyzer.rs` (which spawns
+//! Unlike the binary indexer in `ra_binary.rs` (which spawns
 //! `rust-analyzer scip`), this one keeps an `AnalysisHost` + `Vfs` warm in
-//! `self.state`. Phase 6 wires the warm state through `index_incremental`:
-//! second and subsequent syncs in the same process feed only the changed
-//! files into `Vfs::set_file_contents`, drain via `take_changes`, and
+//! `self.state`. Warm incremental sync feeds only changed files into
+//! `Vfs::set_file_contents`, drains via `take_changes`, and
 //! `AnalysisHost::apply_change` — letting salsa skip work for everything
 //! that didn't move. Crate-graph edits (`Cargo.toml`/`Cargo.lock`) and any
 //! workspace mismatch fall through to the cold full-load path.
