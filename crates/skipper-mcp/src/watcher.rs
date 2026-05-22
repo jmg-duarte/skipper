@@ -295,6 +295,21 @@ async fn sync_once(
         Store::open_staging(db_path).context("opening staging DB")?;
     skipper_scip::ingest_with_root(&scip_path, &staging, indexer.name(), Some(workspace))
         .context("ingesting SCIP into staging DB")?;
+    // Re-persist meta — staging starts empty, so without these the live DB
+    // would lose `workspace_root` (and `skipper_context` snippet resolution)
+    // after the first watcher reindex.
+    if let Some(ws) = workspace.to_str() {
+        staging
+            .set_meta("workspace_root", ws)
+            .context("setting workspace_root meta")?;
+    }
+    if let Ok(now) = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+    {
+        staging
+            .set_meta("last_indexed_at", &now)
+            .context("setting last_indexed_at meta")?;
+    }
     let nodes = staging.node_count().unwrap_or(0);
     let edges = staging.edge_count().unwrap_or(0);
     staging

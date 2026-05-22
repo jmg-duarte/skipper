@@ -121,6 +121,16 @@ struct ImpactView {
 struct StatusView {
     nodes: i64,
     edges: i64,
+    /// Absolute path of the live skipper.db backing this server.
+    db_path: String,
+    /// Workspace root recorded at index time. `None` if the DB was created
+    /// outside of `skipper index` / `skipper reindex` (e.g. raw store init).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_root: Option<String>,
+    /// RFC3339 UTC timestamp of the most recent successful (re)index. `None`
+    /// for DBs created before this field was introduced.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_indexed_at: Option<String>,
 }
 
 // MCP requires tool outputSchema to have an `object` root, so list-returning
@@ -281,7 +291,9 @@ impl SkipperServer {
             .map_err(|e| format!("build_context failed: {e}"))
     }
 
-    #[tool(description = "Return node and edge counts for the current index.")]
+    #[tool(
+        description = "Return health info for the live index: node/edge counts, the DB path, the indexed workspace root, and the timestamp of the most recent (re)index."
+    )]
     pub async fn skipper_index_info(&self) -> Result<Json<StatusView>, String> {
         let store = lock_store(&self.store);
         let nodes = store
@@ -290,7 +302,19 @@ impl SkipperServer {
         let edges = store
             .edge_count()
             .map_err(|e| format!("edge_count failed: {e}"))?;
-        Ok(Json(StatusView { nodes, edges }))
+        let db_path = store.path().display().to_string();
+        // Read fresh — workspace_root and last_indexed_at can be (re)written
+        // by the watcher after a reindex+swap, so don't reuse the cached
+        // SkipperServer.workspace_root from construction time.
+        let workspace_root = store.get_meta("workspace_root").ok().flatten();
+        let last_indexed_at = store.get_meta("last_indexed_at").ok().flatten();
+        Ok(Json(StatusView {
+            nodes,
+            edges,
+            db_path,
+            workspace_root,
+            last_indexed_at,
+        }))
     }
 }
 

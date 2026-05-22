@@ -177,6 +177,11 @@ async fn run_index(workspace: PathBuf, mode: IndexMode) -> Result<()> {
     if let Some(ws) = workspace.to_str() {
         staging.set_meta("workspace_root", ws)?;
     }
+    if let Ok(now) = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+    {
+        staging.set_meta("last_indexed_at", &now)?;
+    }
     let nodes = staging.node_count()?;
     let edges = staging.edge_count()?;
     // Last safe interrupt point: once swap_into_place starts, the rename is
