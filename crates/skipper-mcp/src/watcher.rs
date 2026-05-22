@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -11,7 +11,7 @@ use notify_debouncer_full::{
     DebounceEventResult, Debouncer, RecommendedCache, new_debouncer,
 };
 use skipper_indexers::Indexer;
-use skipper_store::Store;
+use skipper_store::{CodebaseStats, Durations, RunMetrics, Store};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
@@ -286,15 +286,29 @@ async fn sync_once(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| workspace.join(".skipper"));
 
+    let run_started = Instant::now();
+    let started_at = now_rfc3339();
+
+    let t1 = Instant::now();
     let scip_path = indexer
         .index_incremental(workspace, changed, &out_dir)
         .await
         .context("indexer.index_incremental failed")?;
+    let scip_gen_ms = t1.elapsed().as_millis() as u64;
+    let scip_bytes = std::fs::metadata(&scip_path).map(|m| m.len()).unwrap_or(0);
 
+    let t2 = Instant::now();
     let staging =
         Store::open_staging(db_path).context("opening staging DB")?;
-    skipper_scip::ingest_with_root(&scip_path, &staging, indexer.name(), Some(workspace))
-        .context("ingesting SCIP into staging DB")?;
+    skipper_scip::ingest_with_root(
+        &scip_path,
+        &staging,
+        indexer.name(),
+        Some(workspace),
+        &skipper_store::NoopProgress,
+    )
+    .context("ingesting SCIP into staging DB")?;
+    let db_write_ms = t2.elapsed().as_millis() as u64;
     // Re-persist meta — staging starts empty, so without these the live DB
     // would lose `workspace_root` (and `skipper_context` snippet resolution)
     // after the first watcher reindex.
@@ -310,22 +324,75 @@ async fn sync_once(
             .set_meta("last_indexed_at", &now)
             .context("setting last_indexed_at meta")?;
     }
-    let nodes = staging.node_count().unwrap_or(0);
-    let edges = staging.edge_count().unwrap_or(0);
+
+    let codebase = CodebaseStats {
+        files: staging.file_count().unwrap_or(0),
+        nodes_total: staging.node_count().unwrap_or(0),
+        nodes_by_kind: staging.node_counts_by_kind().unwrap_or_default(),
+        edges_total: staging.edge_count().unwrap_or(0),
+        edges_by_kind: staging.edge_counts_by_kind().unwrap_or_default(),
+    };
+
+    let t3 = Instant::now();
     staging
         .swap_into_place(db_path)
         .context("swapping staging into place")?;
+    let swap_ms = t3.elapsed().as_millis() as u64;
+
+    let mut metrics = RunMetrics {
+        started_at,
+        finished_at: now_rfc3339(),
+        durations_ms: Durations {
+            workspace_detect: 0,
+            scip_gen: scip_gen_ms,
+            scip_parse: 0,
+            db_write: db_write_ms,
+            swap: swap_ms,
+            total: run_started.elapsed().as_millis() as u64,
+        },
+        codebase: codebase.clone(),
+        scip_bytes,
+        indexer: indexer.name().to_string(),
+        mode: "incremental".into(),
+        // The watcher's log file is the long-lived per-process file the CLI
+        // opens at `skipper serve` startup. We don't have the path here, so
+        // `skipper_index_info` surfaces it from the server's own state.
+        log_path: None,
+    };
 
     // Reopen the live store inside the running MCP server so subsequent
     // queries see the freshly-swapped DB. Recover from a poisoned mutex
     // rather than crashing the watcher.
     let new_store = Store::open_or_init(db_path).context("reopening live store")?;
+    if let Err(e) = new_store.set_last_run_metrics(&metrics) {
+        warn!(error = ?e, "failed to persist last_run_metrics");
+    }
+    if let Err(e) = new_store.record_run(&metrics) {
+        warn!(error = ?e, "failed to append index_runs row");
+    }
     *store_handle
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = new_store;
 
-    info!(nodes, edges, "reindexed and swapped");
+    // total includes the live-DB metrics write too — keep the displayed
+    // figure consistent with the on-disk one.
+    metrics.durations_ms.total = run_started.elapsed().as_millis() as u64;
+
+    info!(
+        nodes = codebase.nodes_total,
+        edges = codebase.edges_total,
+        scip_gen_ms,
+        db_write_ms,
+        total_ms = metrics.durations_ms.total,
+        "reindexed and swapped"
+    );
     Ok(())
+}
+
+fn now_rfc3339() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

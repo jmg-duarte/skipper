@@ -4,7 +4,7 @@ use std::path::Path;
 use anyhow::Result;
 use protobuf::{Enum, Message};
 use scip::types::{Index, SymbolInformation};
-use skipper_store::{EdgeRef, NodeRef, Store};
+use skipper_store::{EdgeRef, NodeRef, NoopProgress, Progress, Store};
 use tracing::debug;
 
 const KIND_CALL: i32 = 0;
@@ -16,17 +16,22 @@ const ROLE_DEFINITION: i32 = 1;
 const ROLE_IMPORT: i32 = 2;
 
 pub fn ingest(scip_path: &Path, store: &Store, indexer_name: &str) -> Result<()> {
-    ingest_with_root(scip_path, store, indexer_name, None)
+    ingest_with_root(scip_path, store, indexer_name, None, &NoopProgress)
 }
 
 /// Like `ingest`, but also reads source files under `workspace_root` to
 /// synthesize IMPL edges from `#[derive(...)]` attributes. Pass `None`
 /// when there is no on-disk source.
+///
+/// `progress` receives one `tick(1)` per SCIP document so callers can show a
+/// real progress bar over the dominant ingest loop. Pass [`NoopProgress`]
+/// when no UI is wanted.
 pub fn ingest_with_root(
     scip_path: &Path,
     store: &Store,
     indexer_name: &str,
     workspace_root: Option<&Path>,
+    progress: &dyn Progress,
 ) -> Result<()> {
     let bytes = std::fs::read(scip_path)?;
     let index = Index::parse_from_bytes(&bytes)?;
@@ -38,7 +43,7 @@ pub fn ingest_with_root(
 
     // RAII: if ingest_index returns Err, `tx` drops here and rolls back.
     let tx = store.transaction()?;
-    ingest_index(&index, store, indexer_name, workspace_root)?;
+    ingest_index(&index, store, indexer_name, workspace_root, progress)?;
     tx.commit()
 }
 
@@ -47,6 +52,7 @@ fn ingest_index(
     store: &Store,
     indexer: &str,
     workspace_root: Option<&Path>,
+    progress: &dyn Progress,
 ) -> Result<()> {
     // Build symbol → SymbolInformation lookup (doc-local overrides external)
     let mut sym_info: HashMap<&str, &SymbolInformation> =
@@ -60,7 +66,9 @@ fn ingest_index(
         }
     }
 
+    progress.set_total(index.documents.len() as u64);
     for doc in &index.documents {
+        progress.tick(1);
         // Definition occurrences sorted by start_line for enclosing-symbol lookup
         let mut def_lines: Vec<(i32, &str)> = doc
             .occurrences

@@ -80,6 +80,7 @@ fn bench_ingest(c: &mut Criterion) {
                             black_box(&store),
                             black_box(indexer.name()),
                             black_box(Some(fixture_root.as_path())),
+                            &skipper_store::NoopProgress,
                         )
                         .unwrap();
                     },

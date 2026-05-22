@@ -54,3 +54,13 @@ CREATE TRIGGER IF NOT EXISTS nodes_fts_update AFTER UPDATE ON nodes BEGIN
     INSERT INTO nodes_fts(rowid, name, signature, documentation)
     VALUES (new.rowid, new.name, new.signature, new.documentation);
 END;
+
+-- Per-run telemetry. The most-recent run is also mirrored into `meta` under
+-- the key `metrics.last_run` for one-row fast lookup; this table keeps a
+-- short window (trimmed to 20 by `Store::record_run`) for trend display.
+CREATE TABLE IF NOT EXISTS index_runs (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    finished_at  TEXT NOT NULL,
+    metrics_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS index_runs_finished_at ON index_runs(finished_at DESC);

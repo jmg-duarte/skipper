@@ -131,8 +131,14 @@ fn build_with(name: &str, indexer: &dyn Indexer) -> Result<FixtureStore> {
             })?
     };
 
-    skipper_scip::ingest_with_root(&scip_path, &store, indexer.name(), Some(&fixture))
-        .with_context(|| format!("ingesting SCIP for {name} failed"))?;
+    skipper_scip::ingest_with_root(
+        &scip_path,
+        &store,
+        indexer.name(),
+        Some(&fixture),
+        &skipper_store::NoopProgress,
+    )
+    .with_context(|| format!("ingesting SCIP for {name} failed"))?;
 
     Ok(FixtureStore(Mutex::new(store)))
 }

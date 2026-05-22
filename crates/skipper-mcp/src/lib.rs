@@ -7,7 +7,7 @@ use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use skipper_store::{Edge, Node, Store};
+use skipper_store::{Edge, Node, RunMetrics, Store};
 
 mod watcher;
 
@@ -131,6 +131,19 @@ struct StatusView {
     /// for DBs created before this field was introduced.
     #[serde(skip_serializing_if = "Option::is_none")]
     last_indexed_at: Option<String>,
+    /// Most recent indexing run's metrics (codebase totals, phase timings,
+    /// SCIP bytes, indexer name, mode). `None` for DBs from before this
+    /// field existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metrics: Option<RunMetrics>,
+    /// Up to 5 prior runs, newest first. Empty for fresh DBs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    recent_runs: Vec<RunMetrics>,
+    /// Path to the per-process server log file (under `$TMPDIR/skipper/`).
+    /// Users can attach this to bug reports for inspection of watcher
+    /// behavior. `None` if the server failed to open a log file at startup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log_path: Option<String>,
 }
 
 // MCP requires tool outputSchema to have an `object` root, so list-returning
@@ -160,10 +173,17 @@ struct ImpactList {
 pub struct SkipperServer {
     store: Arc<Mutex<Store>>,
     workspace_root: Option<PathBuf>,
+    /// Per-process log file shown in `skipper_index_info` so users can find
+    /// the file to attach to bug reports.
+    log_path: Option<PathBuf>,
 }
 
 impl SkipperServer {
     pub fn new(store: Store) -> Self {
+        Self::with_log(store, None)
+    }
+
+    pub fn with_log(store: Store, log_path: Option<PathBuf>) -> Self {
         // Workspace root is read from the DB's `meta` table when present, so
         // `skipper_context` can resolve relative file paths against disk even
         // when the server was started without --watch.
@@ -175,6 +195,7 @@ impl SkipperServer {
         Self {
             store: Arc::new(Mutex::new(store)),
             workspace_root,
+            log_path,
         }
     }
 
@@ -292,7 +313,7 @@ impl SkipperServer {
     }
 
     #[tool(
-        description = "Return health info for the live index: node/edge counts, the DB path, the indexed workspace root, and the timestamp of the most recent (re)index."
+        description = "Return health info for the live index: node/edge counts, the DB path, the indexed workspace root, the timestamp of the most recent (re)index, recent run metrics (timings + codebase totals), and the on-disk path of the server's log file."
     )]
     pub async fn skipper_index_info(&self) -> Result<Json<StatusView>, String> {
         let store = lock_store(&self.store);
@@ -308,12 +329,20 @@ impl SkipperServer {
         // SkipperServer.workspace_root from construction time.
         let workspace_root = store.get_meta("workspace_root").ok().flatten();
         let last_indexed_at = store.get_meta("last_indexed_at").ok().flatten();
+        // Metrics may be absent on DBs created before this telemetry landed
+        // or before the first run finishes; both `metrics` and `recent_runs`
+        // gracefully degrade in that case.
+        let metrics = store.get_last_run_metrics().ok().flatten();
+        let recent_runs = store.recent_runs(5).unwrap_or_default();
         Ok(Json(StatusView {
             nodes,
             edges,
             db_path,
             workspace_root,
             last_indexed_at,
+            metrics,
+            recent_runs,
+            log_path: self.log_path.as_ref().map(|p| p.display().to_string()),
         }))
     }
 }
@@ -341,8 +370,18 @@ fn lock_store(store: &Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
 impl ServerHandler for SkipperServer {}
 
 pub async fn run(db_path: &Path, watch: WatchConfig) -> Result<()> {
+    run_with_log(db_path, watch, None).await
+}
+
+/// Variant of [`run`] that lets the CLI thread the per-process log path into
+/// the server so it shows up in `skipper_index_info` responses.
+pub async fn run_with_log(
+    db_path: &Path,
+    watch: WatchConfig,
+    log_path: Option<PathBuf>,
+) -> Result<()> {
     let store = Store::open_or_init(db_path)?;
-    let server = SkipperServer::new(store);
+    let server = SkipperServer::with_log(store, log_path);
 
     let _watcher = match watch {
         WatchConfig::Disabled => None,

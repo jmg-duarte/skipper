@@ -66,8 +66,14 @@ fn serde_impl_edges_synthesized() {
     } else {
         None
     };
-    skipper_scip::ingest_with_root(&scip, &store, "rust-analyzer/binary", workspace_root)
-        .expect("ingest succeeds");
+    skipper_scip::ingest_with_root(
+        &scip,
+        &store,
+        "rust-analyzer/binary",
+        workspace_root,
+        &skipper_store::NoopProgress,
+    )
+    .expect("ingest succeeds");
 
     let impl_count = store.edge_count_by_kind(KIND_IMPL).unwrap();
     assert!(

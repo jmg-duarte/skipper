@@ -1,11 +1,19 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+pub mod metrics;
+pub mod progress;
+
+pub use metrics::{CodebaseStats, Durations, RunMetrics};
+pub use progress::{NoopProgress, Progress};
+
 const SCHEMA: &str = include_str!("schema.sql");
+
+const META_KEY_LAST_RUN: &str = "metrics.last_run";
 
 pub struct Store {
     conn: Connection,
@@ -234,6 +242,94 @@ impl Store {
         )?)
     }
 
+    /// Distinct file count across all `nodes` rows.
+    pub fn file_count(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT count(DISTINCT file) FROM nodes", [], |r| r.get(0))?)
+    }
+
+    /// Node count grouped by `kind`. Returns an ordered map for deterministic
+    /// JSON output.
+    pub fn node_counts_by_kind(&self) -> Result<BTreeMap<i32, i64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT kind, count(*) FROM nodes GROUP BY kind")?;
+        let mut out = BTreeMap::new();
+        for row in stmt.query_map([], |r| Ok((r.get::<_, i32>(0)?, r.get::<_, i64>(1)?)))? {
+            let (k, c) = row?;
+            out.insert(k, c);
+        }
+        Ok(out)
+    }
+
+    /// Edge count grouped by `kind`.
+    pub fn edge_counts_by_kind(&self) -> Result<BTreeMap<i32, i64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT kind, count(*) FROM edges GROUP BY kind")?;
+        let mut out = BTreeMap::new();
+        for row in stmt.query_map([], |r| Ok((r.get::<_, i32>(0)?, r.get::<_, i64>(1)?)))? {
+            let (k, c) = row?;
+            out.insert(k, c);
+        }
+        Ok(out)
+    }
+
+    /// Persist `metrics` as the last-run snapshot in `meta`.
+    pub fn set_last_run_metrics(&self, metrics: &RunMetrics) -> Result<()> {
+        let json = serde_json::to_string(metrics).context("serializing RunMetrics")?;
+        self.set_meta(META_KEY_LAST_RUN, &json)
+    }
+
+    /// Read the most recent run's metrics from `meta`, if any.
+    pub fn get_last_run_metrics(&self) -> Result<Option<RunMetrics>> {
+        let Some(s) = self.get_meta(META_KEY_LAST_RUN)? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            serde_json::from_str(&s).context("deserializing RunMetrics from meta")?,
+        ))
+    }
+
+    /// Append `metrics` to the `index_runs` history table and trim to the
+    /// 20 most recent rows. The trim runs in the same transaction as the
+    /// insert so concurrent reads never see a brief overflow.
+    pub fn record_run(&self, metrics: &RunMetrics) -> Result<()> {
+        let json = serde_json::to_string(metrics).context("serializing RunMetrics")?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO index_runs (finished_at, metrics_json) VALUES (?1, ?2)",
+            params![&metrics.finished_at, &json],
+        )?;
+        tx.execute(
+            "DELETE FROM index_runs WHERE id NOT IN (\
+                 SELECT id FROM index_runs ORDER BY finished_at DESC, id DESC LIMIT 20\
+             )",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Return up to `limit` most recent runs from `index_runs`, newest first.
+    /// Rows that fail to deserialize are skipped with a warning rather than
+    /// taking down the whole query.
+    pub fn recent_runs(&self, limit: usize) -> Result<Vec<RunMetrics>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT metrics_json FROM index_runs ORDER BY finished_at DESC, id DESC LIMIT ?1",
+        )?;
+        let mut out = Vec::new();
+        for row in stmt.query_map([limit as i64], |r| r.get::<_, String>(0))? {
+            let s = row?;
+            match serde_json::from_str::<RunMetrics>(&s) {
+                Ok(m) => out.push(m),
+                Err(e) => tracing::warn!(error = %e, "skipping malformed index_runs row"),
+            }
+        }
+        Ok(out)
+    }
+
     /// Inbound edges of a specific kind pointing at `symbol`. One row per
     /// (src, dst, kind, file, line); callers that need unique sources should
     /// dedupe themselves.
@@ -249,7 +345,7 @@ impl Store {
 
     pub fn clear(&self) -> Result<()> {
         self.conn.execute_batch(
-            "BEGIN; DELETE FROM edges; DELETE FROM nodes; DELETE FROM meta; COMMIT;",
+            "BEGIN; DELETE FROM edges; DELETE FROM nodes; DELETE FROM meta; DELETE FROM index_runs; COMMIT;",
         )?;
         Ok(())
     }
@@ -918,6 +1014,98 @@ mod tests {
         let store = Store::open_or_init(&dir.path().join("e.db")).unwrap();
         assert!(store.search("", 10).unwrap().is_empty());
         assert!(store.search("   ", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn last_run_metrics_roundtrip() {
+        let dir = tempdir().unwrap();
+        let store = Store::open_or_init(&dir.path().join("rm.db")).unwrap();
+        assert!(store.get_last_run_metrics().unwrap().is_none());
+
+        let m = RunMetrics {
+            started_at: "2026-05-22T00:00:00Z".into(),
+            finished_at: "2026-05-22T00:00:01Z".into(),
+            durations_ms: Durations { total: 1234, ..Default::default() },
+            scip_bytes: 42,
+            indexer: "test".into(),
+            mode: "full".into(),
+            ..Default::default()
+        };
+        store.set_last_run_metrics(&m).unwrap();
+        let got = store.get_last_run_metrics().unwrap().unwrap();
+        assert_eq!(got.indexer, "test");
+        assert_eq!(got.durations_ms.total, 1234);
+        assert_eq!(got.scip_bytes, 42);
+    }
+
+    #[test]
+    fn record_run_trims_to_twenty() {
+        let dir = tempdir().unwrap();
+        let store = Store::open_or_init(&dir.path().join("rr.db")).unwrap();
+
+        for i in 0..25 {
+            let mut m = RunMetrics::default();
+            // finished_at is monotonic so DESC ordering is unambiguous.
+            m.finished_at = format!("2026-05-22T00:00:{:02}Z", i);
+            m.indexer = format!("run-{i}");
+            store.record_run(&m).unwrap();
+        }
+
+        let recent = store.recent_runs(100).unwrap();
+        assert_eq!(recent.len(), 20, "index_runs must be trimmed to 20 rows");
+        // Newest first: run-24 leads.
+        assert_eq!(recent[0].indexer, "run-24");
+        assert_eq!(recent[19].indexer, "run-5");
+    }
+
+    #[test]
+    fn count_helpers_match_explicit_inserts() {
+        let dir = tempdir().unwrap();
+        let store = Store::open_or_init(&dir.path().join("c.db")).unwrap();
+
+        let mk = |sym: &str, kind: i32, file: &str| Node {
+            symbol: sym.into(),
+            kind,
+            name: sym.into(),
+            file: file.into(),
+            start_line: 0,
+            start_col: 0,
+            end_line: 0,
+            end_col: 0,
+            signature: None,
+            documentation: None,
+            indexer: "test".into(),
+        };
+        store.upsert_node(&mk("a", 17, "src/a.rs")).unwrap(); // kind 17
+        store.upsert_node(&mk("b", 17, "src/a.rs")).unwrap(); // kind 17
+        store.upsert_node(&mk("c", 26, "src/b.rs")).unwrap(); // kind 26
+
+        assert_eq!(store.file_count().unwrap(), 2);
+        let by_kind = store.node_counts_by_kind().unwrap();
+        assert_eq!(by_kind.get(&17).copied(), Some(2));
+        assert_eq!(by_kind.get(&26).copied(), Some(1));
+
+        store
+            .upsert_edge(&Edge {
+                src: "a".into(),
+                dst: "b".into(),
+                kind: 0,
+                file: None,
+                line: None,
+            })
+            .unwrap();
+        store
+            .upsert_edge(&Edge {
+                src: "a".into(),
+                dst: "c".into(),
+                kind: 1,
+                file: None,
+                line: None,
+            })
+            .unwrap();
+        let e_by_kind = store.edge_counts_by_kind().unwrap();
+        assert_eq!(e_by_kind.get(&0).copied(), Some(1));
+        assert_eq!(e_by_kind.get(&1).copied(), Some(1));
     }
 
     #[test]

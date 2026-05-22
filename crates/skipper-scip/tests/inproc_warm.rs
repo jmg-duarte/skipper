@@ -175,8 +175,14 @@ fn ingest_into_store(
 ) -> Store {
     let store = Store::open_or_init(db_path).expect("open store");
     store.clear().expect("clear store");
-    skipper_scip::ingest_with_root(scip_path, &store, indexer.name(), Some(workspace))
-        .expect("ingest scip");
+    skipper_scip::ingest_with_root(
+        scip_path,
+        &store,
+        indexer.name(),
+        Some(workspace),
+        &skipper_store::NoopProgress,
+    )
+    .expect("ingest scip");
     store
 }
 
