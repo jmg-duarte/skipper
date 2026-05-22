@@ -133,7 +133,7 @@ impl SkipperServer {
     }
 
     #[tool(
-        description = "Find all callers of a symbol via BFS traversal. Returns src -> dst edges with file/line where available."
+        description = "Find symbols that call the given symbol, transitively up to `depth` hops."
     )]
     pub async fn skipper_callers(&self, p: Parameters<TraverseParams>) -> Result<String, String> {
         let store = lock_store(&self.store);
@@ -144,7 +144,7 @@ impl SkipperServer {
     }
 
     #[tool(
-        description = "Find all callees of a symbol via BFS traversal. Returns src -> dst edges with file/line where available."
+        description = "Find symbols that the given symbol calls, transitively up to `depth` hops."
     )]
     pub async fn skipper_callees(&self, p: Parameters<TraverseParams>) -> Result<String, String> {
         let store = lock_store(&self.store);
@@ -192,7 +192,7 @@ impl SkipperServer {
     }
 
     #[tool(
-        description = "Build a focused Markdown context dump for a task (e.g. \"retry logic\", \"how does spawning work\"). FTS-searches for matching symbols, expands by 1-hop callers/callees, ranks by edge density, and inlines the source for each. The snippets are complete and authoritative — do NOT re-read the files that this tool already returned source for."
+        description = "Return Markdown context for a task (e.g. \"retry logic\"): the most relevant symbols with signature, docs, and source snippets inlined. The snippets are authoritative — do not re-read those files."
     )]
     pub async fn skipper_context(&self, p: Parameters<ContextParams>) -> Result<String, String> {
         let store = lock_store(&self.store);
