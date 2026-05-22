@@ -232,3 +232,93 @@ async fn skipper_context_returns_markdown() {
     // but the summary block + symbol entries must still render.
     assert!(text.contains("authoritative"));
 }
+
+// -- Negative-path coverage --------------------------------------------------
+
+#[tokio::test]
+async fn skipper_node_symbol_not_found_returns_ok_null() {
+    // Missing symbol is not an error; the tool returns Some(text) describing
+    // the miss. Catches regressions where this gets reclassified as an error.
+    let (_dir, store) = make_test_store();
+    let client = make_client(store).await;
+    let args = serde_json::json!({"symbol": "test_crate::does_not_exist"});
+    let result = client
+        .peer()
+        .call_tool(
+            CallToolRequestParams::new("skipper_node")
+                .with_arguments(args.as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    assert!(!result.is_error.unwrap_or(false), "miss should not be is_error");
+    let text = result.content[0].as_text().unwrap().text.as_str();
+    assert!(
+        text.contains("symbol not found"),
+        "expected 'symbol not found' in {text:?}"
+    );
+}
+
+#[tokio::test]
+async fn skipper_search_empty_query_returns_no_results() {
+    // Empty query is not a server error — the store explicitly returns an
+    // empty result set rather than running an FTS5 match on "".
+    let (_dir, store) = make_test_store();
+    let client = make_client(store).await;
+    let args = serde_json::json!({"query": ""});
+    let result = client
+        .peer()
+        .call_tool(
+            CallToolRequestParams::new("skipper_search")
+                .with_arguments(args.as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    assert!(!result.is_error.unwrap_or(false));
+    let text = result.content[0].as_text().unwrap().text.as_str();
+    assert!(text.contains("no results"), "expected 'no results' in {text:?}");
+}
+
+#[tokio::test]
+async fn skipper_search_oversized_limit_is_clamped() {
+    // limit=10_000 must be clamped to 100 inside the handler; tool returns
+    // a success result rather than rejecting the call.
+    let (_dir, store) = make_test_store();
+    let client = make_client(store).await;
+    let args = serde_json::json!({"query": "foo", "limit": 10_000});
+    let result = client
+        .peer()
+        .call_tool(
+            CallToolRequestParams::new("skipper_search")
+                .with_arguments(args.as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    let _ = assert_success(&result);
+}
+
+#[tokio::test]
+async fn skipper_node_missing_required_param_errors() {
+    // schema-required `symbol` missing → rmcp rejects the call before
+    // dispatching, surfacing it as an error in the tool result.
+    let (_dir, store) = make_test_store();
+    let client = make_client(store).await;
+    let args = serde_json::json!({});
+    let outcome = client
+        .peer()
+        .call_tool(
+            CallToolRequestParams::new("skipper_node")
+                .with_arguments(args.as_object().unwrap().clone()),
+        )
+        .await;
+    // Either the call returns a CallToolResult with is_error=true, or rmcp
+    // converts the param error into a JSON-RPC error before the result lands;
+    // both shapes are acceptable signals of a rejected call.
+    match outcome {
+        Ok(result) => assert!(
+            result.is_error.unwrap_or(false),
+            "missing required arg should set is_error: {:?}",
+            result.content
+        ),
+        Err(_) => {}
+    }
+}
