@@ -197,9 +197,27 @@ fn ingest_index(
     let sym_to_file = build_sym_to_file(index);
     let per_file_imports = build_per_file_imports(index, &sym_info);
 
-    synthesize_impl_edges(&sym_info, &sym_to_file, &per_file_imports, store)?;
+    // display-name → candidate symbols. Built once and shared between
+    // `synthesize_impl_edges` and `synthesize_derive_impl_edges`, both of
+    // which feed it into `resolve_with_imports` for trait/receiver lookup.
+    let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (sym, si) in &sym_info {
+        let n = si.display_name.as_str();
+        if !n.is_empty() && !scip::symbol::is_local_symbol(sym) {
+            by_name.entry(n).or_default().push(sym);
+        }
+    }
+
+    synthesize_impl_edges(&sym_info, &by_name, &sym_to_file, &per_file_imports, store)?;
     if let Some(root) = workspace_root {
-        synthesize_derive_impl_edges(index, &sym_info, &per_file_imports, root, store)?;
+        synthesize_derive_impl_edges(
+            index,
+            &sym_info,
+            &by_name,
+            &per_file_imports,
+            root,
+            store,
+        )?;
     }
 
     Ok(())
@@ -325,6 +343,7 @@ fn resolve_with_imports<'a>(
 fn synthesize_derive_impl_edges(
     index: &Index,
     sym_info: &HashMap<&str, &SymbolInformation>,
+    by_name: &HashMap<&str, Vec<&str>>,
     per_file_imports: &HashMap<(&str, &str), &str>,
     workspace_root: &Path,
     store: &Store,
@@ -351,16 +370,6 @@ fn synthesize_derive_impl_edges(
             by_file_name
                 .entry((doc.relative_path.as_str(), name))
                 .or_insert(occ.symbol.as_str());
-        }
-    }
-
-    // Name → candidate symbols, for trait resolution (mirrors the map built
-    // in `synthesize_impl_edges`).
-    let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (sym, si) in sym_info {
-        let n = si.display_name.as_str();
-        if !n.is_empty() && !scip::symbol::is_local_symbol(sym) {
-            by_name.entry(n).or_default().push(sym);
         }
     }
 
@@ -402,7 +411,7 @@ fn synthesize_derive_impl_edges(
                     trait_name,
                     Some(doc.relative_path.as_str()),
                     per_file_imports,
-                    &by_name,
+                    by_name,
                     src_pkg,
                     -10,
                     true,
@@ -444,19 +453,11 @@ fn synthesize_derive_impl_edges(
 /// all of its implementors, which is what `impact_radius` builds on.
 fn synthesize_impl_edges(
     sym_info: &HashMap<&str, &SymbolInformation>,
+    by_name: &HashMap<&str, Vec<&str>>,
     sym_to_file: &HashMap<&str, &str>,
     per_file_imports: &HashMap<(&str, &str), &str>,
     store: &Store,
 ) -> Result<()> {
-    // name -> candidate symbol strings (for trait/receiver resolution).
-    let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (sym, si) in sym_info {
-        let n = si.display_name.as_str();
-        if !n.is_empty() && !scip::symbol::is_local_symbol(sym) {
-            by_name.entry(n).or_default().push(sym);
-        }
-    }
-
     let trait_kind = scip::types::symbol_information::Kind::Trait.value();
     let mut seen: HashSet<&str> = HashSet::new();
     let mut emitted = 0usize;
@@ -490,7 +491,7 @@ fn synthesize_impl_edges(
             x_name,
             cur_file,
             per_file_imports,
-            &by_name,
+            by_name,
             src_pkg,
             10,
             false,
@@ -509,7 +510,7 @@ fn synthesize_impl_edges(
             t_name,
             cur_file,
             per_file_imports,
-            &by_name,
+            by_name,
             src_pkg,
             -10,
             true,
