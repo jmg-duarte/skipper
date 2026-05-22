@@ -2,11 +2,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
+use rmcp::handler::server::wrapper::Json;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
-use serde::Deserialize;
-use skipper_store::Store;
+use serde::{Deserialize, Serialize};
+use skipper_store::{Edge, Node, Store};
 
 mod watcher;
 
@@ -48,6 +49,104 @@ struct ContextParams {
     max_nodes: Option<u32>,
 }
 
+/// Public projection of `skipper_store::Node`. Lines are 1-based here so
+/// clients can quote them straight into editor commands without an offset.
+#[derive(Debug, Serialize, JsonSchema)]
+struct NodeView {
+    symbol: String,
+    kind: i32,
+    name: String,
+    file: String,
+    start_line: i32,
+    end_line: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signature: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    documentation: Option<String>,
+    indexer: String,
+}
+
+impl From<&Node> for NodeView {
+    fn from(n: &Node) -> Self {
+        Self {
+            symbol: n.symbol.clone(),
+            kind: n.kind,
+            name: n.name.clone(),
+            file: n.file.clone(),
+            start_line: n.start_line + 1,
+            end_line: n.end_line + 1,
+            signature: n.signature.clone(),
+            documentation: n.documentation.clone(),
+            indexer: n.indexer.clone(),
+        }
+    }
+}
+
+/// Public projection of `skipper_store::Edge`. `line` is 1-based.
+#[derive(Debug, Serialize, JsonSchema)]
+struct EdgeView {
+    src: String,
+    dst: String,
+    kind: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line: Option<i32>,
+}
+
+impl From<&Edge> for EdgeView {
+    fn from(e: &Edge) -> Self {
+        Self {
+            src: e.src.clone(),
+            dst: e.dst.clone(),
+            kind: e.kind,
+            file: e.file.clone(),
+            line: e.line.map(|l| l + 1),
+        }
+    }
+}
+
+/// One row of an impact-radius result: a symbol plus a best-effort
+/// hydrated location (None for symbols with no node row, e.g. externals).
+#[derive(Debug, Serialize, JsonSchema)]
+struct ImpactView {
+    symbol: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line: Option<i32>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct StatusView {
+    nodes: i64,
+    edges: i64,
+}
+
+// MCP requires tool outputSchema to have an `object` root, so list-returning
+// tools wrap their payload in a single-field struct rather than returning the
+// list directly.
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct SearchResult {
+    nodes: Vec<NodeView>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct NodeResult {
+    node: Option<NodeView>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct EdgeList {
+    edges: Vec<EdgeView>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct ImpactList {
+    impacted: Vec<ImpactView>,
+}
+
 pub struct SkipperServer {
     store: Arc<Mutex<Store>>,
     workspace_root: Option<PathBuf>,
@@ -81,114 +180,94 @@ impl SkipperServer {
     #[tool(
         description = "Search for symbols by name using full-text search. Returns symbol string, kind, file and line for each match."
     )]
-    pub async fn skipper_search(&self, p: Parameters<SearchParams>) -> Result<String, String> {
+    pub async fn skipper_search(
+        &self,
+        p: Parameters<SearchParams>,
+    ) -> Result<Json<SearchResult>, String> {
         let store = lock_store(&self.store);
         let nodes = store
             .search(&p.0.query, p.0.limit.unwrap_or(20).min(100) as usize)
             .map_err(|e| format!("search failed: {e}"))?;
-        if nodes.is_empty() {
-            return Ok(format!("no results for {:?}", p.0.query));
-        }
-        let mut out = String::new();
-        for n in &nodes {
-            out.push_str(&format!(
-                "{} (kind={}) {}:{}\n",
-                n.symbol,
-                n.kind,
-                n.file,
-                n.start_line + 1
-            ));
-        }
-        out.push_str(&format!("{} result(s)", nodes.len()));
-        Ok(out)
+        Ok(Json(SearchResult {
+            nodes: nodes.iter().map(NodeView::from).collect(),
+        }))
     }
 
     #[tool(
-        description = "Get full details for a specific symbol: kind, file, line range, signature, and documentation."
+        description = "Get full details for a specific symbol: kind, file, line range, signature, and documentation. Returns null when no node has that symbol."
     )]
-    pub async fn skipper_node(&self, p: Parameters<SymbolParams>) -> Result<String, String> {
+    pub async fn skipper_node(
+        &self,
+        p: Parameters<SymbolParams>,
+    ) -> Result<Json<NodeResult>, String> {
         let store = lock_store(&self.store);
         let node = store
             .node(&p.0.symbol)
             .map_err(|e| format!("node lookup failed: {e}"))?;
-        let Some(n) = node else {
-            return Ok(format!("symbol not found: {}", p.0.symbol));
-        };
-        let mut out = format!(
-            "symbol: {}\nkind: {}\nfile: {}\nlines: {}-{}\n",
-            n.symbol,
-            n.kind,
-            n.file,
-            n.start_line + 1,
-            n.end_line + 1
-        );
-        if let Some(sig) = &n.signature {
-            out.push_str(&format!("signature: {sig}\n"));
-        }
-        if let Some(doc) = &n.documentation {
-            out.push_str(&format!("documentation: {doc}\n"));
-        }
-        out.push_str(&format!("indexer: {}", n.indexer));
-        Ok(out)
+        Ok(Json(NodeResult {
+            node: node.as_ref().map(NodeView::from),
+        }))
     }
 
     #[tool(
         description = "Find symbols that call the given symbol, transitively up to `depth` hops."
     )]
-    pub async fn skipper_callers(&self, p: Parameters<TraverseParams>) -> Result<String, String> {
+    pub async fn skipper_callers(
+        &self,
+        p: Parameters<TraverseParams>,
+    ) -> Result<Json<EdgeList>, String> {
         let store = lock_store(&self.store);
         let edges = store
             .callers(&p.0.symbol, clamp_depth(p.0.depth))
             .map_err(|e| format!("callers traversal failed: {e}"))?;
-        Ok(format_edges(&edges))
+        Ok(Json(EdgeList {
+            edges: edges.iter().map(EdgeView::from).collect(),
+        }))
     }
 
     #[tool(
         description = "Find symbols that the given symbol calls, transitively up to `depth` hops."
     )]
-    pub async fn skipper_callees(&self, p: Parameters<TraverseParams>) -> Result<String, String> {
+    pub async fn skipper_callees(
+        &self,
+        p: Parameters<TraverseParams>,
+    ) -> Result<Json<EdgeList>, String> {
         let store = lock_store(&self.store);
         let edges = store
             .callees(&p.0.symbol, clamp_depth(p.0.depth))
             .map_err(|e| format!("callees traversal failed: {e}"))?;
-        Ok(format_edges(&edges))
+        Ok(Json(EdgeList {
+            edges: edges.iter().map(EdgeView::from).collect(),
+        }))
     }
 
     #[tool(
         description = "Estimate the blast radius of changing a symbol. Returns all transitively-impacted symbols: callers (recursive) plus any types that implement the symbol if it's a trait. Use this before refactoring to scope what needs review."
     )]
-    pub async fn skipper_impact(&self, p: Parameters<TraverseParams>) -> Result<String, String> {
+    pub async fn skipper_impact(
+        &self,
+        p: Parameters<TraverseParams>,
+    ) -> Result<Json<ImpactList>, String> {
         let store = lock_store(&self.store);
         let depth = clamp_depth(p.0.depth);
         let symbols = store
             .impact_radius(&p.0.symbol, depth)
             .map_err(|e| format!("impact_radius failed: {e}"))?;
-        if symbols.is_empty() {
-            return Ok(format!("no impact found for {} at depth {depth}", p.0.symbol));
-        }
-        let mut out = String::new();
-        for sym in &symbols {
+        let mut impacted = Vec::with_capacity(symbols.len());
+        for sym in symbols {
             // Best-effort hydrate to file:line; impact set can include
             // symbols (e.g. external traits) that have no node row.
-            match store.node(sym) {
-                Ok(Some(n)) => {
-                    out.push_str(&format!(
-                        "{sym}  ({}:{})\n",
-                        n.file,
-                        n.start_line + 1
-                    ));
-                }
-                _ => {
-                    out.push_str(sym);
-                    out.push('\n');
-                }
-            }
+            let (file, line) = match store.node(&sym) {
+                Ok(Some(n)) => (Some(n.file), Some(n.start_line + 1)),
+                _ => (None, None),
+            };
+            impacted.push(ImpactView {
+                symbol: sym,
+                file,
+                line,
+            });
         }
-        out.push_str(&format!(
-            "{} impacted symbol(s) at depth {depth}",
-            symbols.len()
-        ));
-        Ok(out)
+        Ok(Json(ImpactList { impacted }))
     }
 
     #[tool(
@@ -203,7 +282,7 @@ impl SkipperServer {
     }
 
     #[tool(description = "Return node and edge counts for the current index.")]
-    pub async fn skipper_index_info(&self) -> Result<String, String> {
+    pub async fn skipper_index_info(&self) -> Result<Json<StatusView>, String> {
         let store = lock_store(&self.store);
         let nodes = store
             .node_count()
@@ -211,7 +290,7 @@ impl SkipperServer {
         let edges = store
             .edge_count()
             .map_err(|e| format!("edge_count failed: {e}"))?;
-        Ok(format!("nodes: {nodes}\nedges: {edges}"))
+        Ok(Json(StatusView { nodes, edges }))
     }
 }
 
@@ -232,25 +311,6 @@ fn clamp_depth(depth: Option<u32>) -> u32 {
 /// swap_into_place and replacing the inner Store).
 fn lock_store(store: &Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
     store.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn format_edges(edges: &[skipper_store::Edge]) -> String {
-    if edges.is_empty() {
-        return "no edges found".to_owned();
-    }
-    let mut out = String::new();
-    for e in edges {
-        let loc = match (&e.file, e.line) {
-            (Some(f), Some(l)) => format!(" {}:{}", f, l + 1),
-            _ => String::new(),
-        };
-        out.push_str(&format!(
-            "{} -> {} (kind={}){}\n",
-            e.src, e.dst, e.kind, loc
-        ));
-    }
-    out.push_str(&format!("{} edge(s)", edges.len()));
-    out
 }
 
 #[tool_handler]

@@ -118,9 +118,10 @@ async fn skipper_index_info_returns_counts() {
         .call_tool(CallToolRequestParams::new("skipper_index_info"))
         .await
         .unwrap();
-    let text = assert_success(&result);
-    assert!(text.contains("nodes: 2"), "expected nodes: 2 in {text:?}");
-    assert!(text.contains("edges: 1"), "expected edges: 1 in {text:?}");
+    assert!(!result.is_error.unwrap_or(false));
+    let structured = result.structured_content.as_ref().unwrap();
+    assert_eq!(structured["nodes"], 2);
+    assert_eq!(structured["edges"], 1);
 }
 
 #[tokio::test]
@@ -205,11 +206,15 @@ async fn skipper_impact_returns_callers_set() {
         )
         .await
         .unwrap();
-    let text = assert_success(&result);
+    assert!(!result.is_error.unwrap_or(false));
     // bar calls foo; impact(foo) must include bar with its file:line hydrated.
-    assert!(text.contains("test_crate::bar"), "got: {text:?}");
-    assert!(text.contains("src/lib.rs"), "got: {text:?}");
-    assert!(text.contains("impacted symbol"), "got: {text:?}");
+    let structured = result.structured_content.as_ref().unwrap();
+    let rows = structured["impacted"].as_array().unwrap();
+    let bar = rows
+        .iter()
+        .find(|r| r["symbol"] == "test_crate::bar")
+        .unwrap_or_else(|| panic!("test_crate::bar missing in {structured}"));
+    assert_eq!(bar["file"], "src/lib.rs");
 }
 
 #[tokio::test]
@@ -237,8 +242,9 @@ async fn skipper_context_returns_markdown() {
 
 #[tokio::test]
 async fn skipper_node_symbol_not_found_returns_ok_null() {
-    // Missing symbol is not an error; the tool returns Some(text) describing
-    // the miss. Catches regressions where this gets reclassified as an error.
+    // Missing symbol is not an error; the tool returns Json(None) which
+    // serializes to a JSON null. Catches regressions where this gets
+    // reclassified as an error.
     let (_dir, store) = make_test_store();
     let client = make_client(store).await;
     let args = serde_json::json!({"symbol": "test_crate::does_not_exist"});
@@ -251,10 +257,10 @@ async fn skipper_node_symbol_not_found_returns_ok_null() {
         .await
         .unwrap();
     assert!(!result.is_error.unwrap_or(false), "miss should not be is_error");
-    let text = result.content[0].as_text().unwrap().text.as_str();
+    let structured = result.structured_content.as_ref().unwrap();
     assert!(
-        text.contains("symbol not found"),
-        "expected 'symbol not found' in {text:?}"
+        structured["node"].is_null(),
+        "expected node:null, got {structured}"
     );
 }
 
@@ -274,8 +280,9 @@ async fn skipper_search_empty_query_returns_no_results() {
         .await
         .unwrap();
     assert!(!result.is_error.unwrap_or(false));
-    let text = result.content[0].as_text().unwrap().text.as_str();
-    assert!(text.contains("no results"), "expected 'no results' in {text:?}");
+    let structured = result.structured_content.as_ref().unwrap();
+    let rows = structured["nodes"].as_array().unwrap();
+    assert!(rows.is_empty(), "expected empty nodes, got {structured}");
 }
 
 #[tokio::test]
