@@ -441,38 +441,39 @@ impl Store {
     }
 
     fn bfs(&self, start: &str, depth: u32, forward: bool) -> Result<Vec<Edge>> {
-        let mut visited = HashSet::new();
-        let mut queue = VecDeque::new();
-        let mut result = Vec::new();
-
-        visited.insert(start.to_owned());
-        queue.push_back((start.to_owned(), 0u32));
-
-        let sql_fwd = "SELECT src, dst, kind, file, line FROM edges WHERE src = ?1";
-        let sql_rev = "SELECT src, dst, kind, file, line FROM edges WHERE dst = ?1";
-
-        while let Some((sym, d)) = queue.pop_front() {
-            if d >= depth {
-                continue;
-            }
-            let sql = if forward { sql_fwd } else { sql_rev };
-            let mut stmt = self.conn.prepare_cached(sql)?;
-            let edges: Vec<Edge> = stmt
-                .query_map([&sym], row_to_edge)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for edge in edges {
-                let next = if forward {
-                    edge.dst.clone()
-                } else {
-                    edge.src.clone()
-                };
-                if visited.insert(next.clone()) {
-                    queue.push_back((next, d + 1));
-                }
-                result.push(edge);
-            }
-        }
-        Ok(result)
+        // Single recursive CTE rather than one round-trip per node. The
+        // `nodes` CTE materializes everything reachable in `< depth` hops
+        // (so its outbound/inbound edges are at depth `<= depth`); UNION
+        // dedupes on (sym, d) so cycles terminate. The outer SELECT then
+        // picks all edges whose anchor side is in that frontier.
+        let sql = if forward {
+            "WITH RECURSIVE nodes(sym, d) AS (
+                 SELECT ?1, 0
+                 UNION
+                 SELECT e.dst, n.d + 1
+                 FROM edges e JOIN nodes n ON e.src = n.sym
+                 WHERE n.d + 1 < ?2
+             )
+             SELECT DISTINCT e.src, e.dst, e.kind, e.file, e.line
+             FROM edges e
+             WHERE e.src IN (SELECT sym FROM nodes)"
+        } else {
+            "WITH RECURSIVE nodes(sym, d) AS (
+                 SELECT ?1, 0
+                 UNION
+                 SELECT e.src, n.d + 1
+                 FROM edges e JOIN nodes n ON e.dst = n.sym
+                 WHERE n.d + 1 < ?2
+             )
+             SELECT DISTINCT e.src, e.dst, e.kind, e.file, e.line
+             FROM edges e
+             WHERE e.dst IN (SELECT sym FROM nodes)"
+        };
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        let edges = stmt
+            .query_map(params![start, depth as i64], row_to_edge)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(edges)
     }
 }
 
