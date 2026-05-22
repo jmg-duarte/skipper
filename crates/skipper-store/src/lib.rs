@@ -55,8 +55,16 @@ pub struct Edge {
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
+        // cache_size is given in KiB when negative, so -65536 = 64 MiB (up
+        // from the implicit 40 MiB at 10 000 4-KiB pages); helps the
+        // long-lived MCP read connection keep the working set hot.
+        // temp_store=MEMORY keeps ORDER BY / DISTINCT / recursive-CTE
+        // scratch off disk, which matters most for the BFS recursive CTE.
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=10000;",
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA cache_size=-65536;
+             PRAGMA temp_store=MEMORY;",
         )?;
         conn.execute_batch(SCHEMA)?;
         Ok(Self {
