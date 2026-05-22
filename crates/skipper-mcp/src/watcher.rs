@@ -153,9 +153,20 @@ fn path_is_relevant(
 /// `is_ignored` applies them outer-to-inner so deeper rules can override
 /// shallower ones — matching git's own semantics.
 ///
+/// Why we re-implement what looks like the `ignore` crate's job: that crate
+/// exposes a *walker* (`WalkBuilder::git_ignore(true)`) which respects
+/// nested `.gitignore` during traversal, but its internal layered matcher
+/// (`ignore::dir::Ignore`) is `pub(crate)`. The watcher reacts to `notify`
+/// events at arbitrary paths and needs `is_ignored(&Path)` — a path-test
+/// API the crate doesn't expose. The realistic alternatives are pulling in
+/// `git2` for `Repository::is_path_ignored` (heavy, requires a git repo)
+/// or polling via the walker (wrong shape for an event-driven watcher), so
+/// we lift the per-file `Gitignore` matchers ourselves.
+///
 /// Nested `.gitignore` files in `target/`, `.git/`, etc. are *not* loaded:
-/// `WalkBuilder::standard_filters(true)` already skips those directories.
-/// Adding rules from an ignored subtree would be wasted work.
+/// the `filter_entry` below prunes those directories so we never descend
+/// into a multi-GB `target/`. Adding rules from an ignored subtree would
+/// be wasted work.
 ///
 /// Built once at watcher startup. We don't re-read `.gitignore`s if they
 /// change at runtime — that's a v2 concern. The hard-coded

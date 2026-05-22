@@ -435,6 +435,14 @@ fn incremental_blocking(
         return Ok(out_dir.join("index.scip"));
     }
     st.host.apply_change(change);
+    // emit_scip runs under the state lock. No public caller takes this lock
+    // for *reads* today — the MCP server queries `skipper_store::Store`
+    // exclusively and never touches `InprocState`, so the only thing this
+    // lock serializes is back-to-back watcher reindexes (which we want
+    // serialized anyway). If we ever add a live-analysis read path through
+    // `RustAnalyzerInprocIndexer`, drop the lock here by capturing an
+    // `AnalysisHost::analysis()` snapshot + cloning the Vfs/root first, then
+    // running emit_scip on the snapshot.
     let scip_path = emit_scip(&st.host, &st.vfs, &st.workspace, out_dir)?;
     info!(
         "ra-inproc: warm incremental sync ({} files) in {:?}",
