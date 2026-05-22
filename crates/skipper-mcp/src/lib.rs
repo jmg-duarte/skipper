@@ -26,7 +26,7 @@ struct SearchParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
-struct SymbolParam {
+struct SymbolParams {
     /// SCIP symbol string (e.g. "rust-analyzer cargo serde 1.0.0 de/Deserialize#")
     symbol: String,
 }
@@ -106,7 +106,7 @@ impl SkipperServer {
     #[tool(
         description = "Get full details for a specific symbol: kind, file, line range, signature, and documentation."
     )]
-    pub async fn skipper_node(&self, p: Parameters<SymbolParam>) -> Result<String, String> {
+    pub async fn skipper_node(&self, p: Parameters<SymbolParams>) -> Result<String, String> {
         let store = lock_store(&self.store);
         let node = store
             .node(&p.0.symbol)
@@ -203,7 +203,7 @@ impl SkipperServer {
     }
 
     #[tool(description = "Return node and edge counts for the current index.")]
-    pub async fn skipper_status(&self) -> Result<String, String> {
+    pub async fn skipper_index_info(&self) -> Result<String, String> {
         let store = lock_store(&self.store);
         let nodes = store
             .node_count()

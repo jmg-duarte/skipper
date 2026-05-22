@@ -97,7 +97,7 @@ async fn tools_list_returns_all_tools() {
         "skipper_node",
         "skipper_callers",
         "skipper_callees",
-        "skipper_status",
+        "skipper_index_info",
         "skipper_impact",
         "skipper_context",
     ] {
@@ -110,12 +110,12 @@ async fn tools_list_returns_all_tools() {
 }
 
 #[tokio::test]
-async fn skipper_status_returns_counts() {
+async fn skipper_index_info_returns_counts() {
     let (_dir, store) = make_test_store();
     let client = make_client(store).await;
     let result = client
         .peer()
-        .call_tool(CallToolRequestParams::new("skipper_status"))
+        .call_tool(CallToolRequestParams::new("skipper_index_info"))
         .await
         .unwrap();
     let text = assert_success(&result);
