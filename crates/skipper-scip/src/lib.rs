@@ -130,7 +130,7 @@ fn ingest_index(
                     && enc != occ.symbol.as_str()
                 {
                     let src = resolve_to_nonlocal(enc, &sym_info);
-                    if src != occ.symbol.as_str() && !src.starts_with("local ") {
+                    if src != occ.symbol.as_str() && !scip::symbol::is_local_symbol(src) {
                         store.upsert_edge(&Edge {
                             src: src.to_owned(),
                             dst: occ.symbol.clone(),
@@ -252,7 +252,7 @@ fn build_per_file_imports<'a>(
             if (occ.symbol_roles & ROLE_IMPORT) == 0 {
                 continue;
             }
-            if occ.symbol.is_empty() || occ.symbol.starts_with("local ") {
+            if occ.symbol.is_empty() || scip::symbol::is_local_symbol(&occ.symbol) {
                 continue;
             }
             // Prefer the SymbolInformation display name (canonical). Fall back
@@ -338,7 +338,7 @@ fn synthesize_derive_impl_edges(
             if occ.symbol.is_empty() || (occ.symbol_roles & ROLE_DEFINITION) == 0 {
                 continue;
             }
-            if occ.symbol.starts_with("local ") {
+            if scip::symbol::is_local_symbol(&occ.symbol) {
                 continue;
             }
             let Some(si) = sym_info.get(occ.symbol.as_str()) else {
@@ -359,7 +359,7 @@ fn synthesize_derive_impl_edges(
     let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
     for (sym, si) in sym_info {
         let n = si.display_name.as_str();
-        if !n.is_empty() && !sym.starts_with("local ") {
+        if !n.is_empty() && !scip::symbol::is_local_symbol(sym) {
             by_name.entry(n).or_default().push(sym);
         }
     }
@@ -452,7 +452,7 @@ fn synthesize_impl_edges(
     let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
     for (sym, si) in sym_info {
         let n = si.display_name.as_str();
-        if !n.is_empty() && !sym.starts_with("local ") {
+        if !n.is_empty() && !scip::symbol::is_local_symbol(sym) {
             by_name.entry(n).or_default().push(sym);
         }
     }
@@ -697,12 +697,12 @@ fn resolve_to_nonlocal<'a>(
     sym: &'a str,
     sym_info: &HashMap<&'a str, &'a SymbolInformation>,
 ) -> &'a str {
-    if !sym.starts_with("local ") {
+    if !scip::symbol::is_local_symbol(sym) {
         return sym;
     }
     let mut cur = sym;
     let mut visited: HashSet<&str> = HashSet::new();
-    while cur.starts_with("local ") {
+    while scip::symbol::is_local_symbol(cur) {
         if !visited.insert(cur) {
             return cur;
         }
