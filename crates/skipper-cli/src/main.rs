@@ -55,9 +55,9 @@ enum Commands {
         text: String,
         #[command(flatten)]
         db: DbArg,
-        /// Maximum number of results
-        #[arg(short, long, default_value_t = 20)]
-        limit: usize,
+        /// Maximum number of results (1..=100, mirroring the MCP search cap)
+        #[arg(short, long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=100))]
+        limit: u32,
     },
     /// Start the MCP server (stdio transport)
     Serve {
@@ -85,7 +85,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Index { workspace } => run_index(workspace.path, IndexMode::Full).await,
         Commands::Sync { workspace } => run_index(workspace.path, IndexMode::Incremental).await,
-        Commands::Query { text, db, limit } => cmd_query(text, db.db, limit),
+        Commands::Query { text, db, limit } => cmd_query(text, db.db, limit as usize),
         Commands::Serve {
             db,
             watch,
