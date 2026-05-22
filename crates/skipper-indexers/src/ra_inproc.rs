@@ -36,14 +36,15 @@ pub struct RustAnalyzerInprocIndexer {
     /// cold-fall-through from incremental). Exposed for tests that need a
     /// deterministic way to check the warm path didn't silently fall back.
     cold_loads: Arc<AtomicU64>,
-    /// Optional fallback used when the in-process load fails at runtime
-    /// (e.g. `load_workspace_at` returns an error due to toolchain drift,
-    /// a corrupt `Cargo.lock`, an OOM during salsa cache prefill, etc.).
-    /// `Some` only when the `rust-analyzer` cargo feature is also enabled —
-    /// otherwise we surface the in-proc error directly with no second try.
+    /// Fallback used when `load_workspace_at` returns an error at runtime
+    /// (toolchain drift, corrupt `Cargo.lock`, OOM during salsa cache
+    /// prefill). Other failure sites — `emit_scip` invariant bails,
+    /// out-dir write errors — are surfaced directly because the binary
+    /// indexer would hit them too. Only present when the `ra-binary`
+    /// cargo feature is also enabled.
     ///
-    /// Disable runtime fallback via `SKIPPER_RA_INPROC_NO_FALLBACK=1` when
-    /// debugging in-proc errors (otherwise the binary fallback masks them).
+    /// `SKIPPER_RA_INPROC_NO_FALLBACK=1` opts out so the original error
+    /// surfaces instead of the binary indexer's.
     #[cfg(feature = "ra-binary")]
     fallback: crate::ra_binary::RustAnalyzerBinaryIndexer,
 }
