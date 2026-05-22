@@ -37,16 +37,16 @@ fn workspace_root() -> PathBuf {
 }
 
 #[test]
+#[ignore = "requires cached serde SCIP fixture; run with --include-ignored after populating it via `cargo test -p skipper-scip --test index_quality serde -- --include-ignored`"]
 fn serde_impl_edges_synthesized() {
     let scip = cached_serde_scip();
-    if !scip.exists() {
-        eprintln!(
-            "skipping: cached SCIP not found at {}; \
-             run `cargo test -p skipper-scip --test index_quality serde -- --include-ignored` once",
-            scip.display()
-        );
-        return;
-    }
+    assert!(
+        scip.exists(),
+        "cached SCIP not found at {}; \
+         run `cargo test -p skipper-scip --test index_quality serde -- --include-ignored` \
+         once to populate the fixture",
+        scip.display()
+    );
 
     let dir = tempdir().unwrap();
     let db_path = if let Ok(p) = std::env::var("SKIPPER_DEBUG_DB") {
