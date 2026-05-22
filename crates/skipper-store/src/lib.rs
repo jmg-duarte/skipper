@@ -142,18 +142,15 @@ impl Store {
         Ok(StoreTx { tx })
     }
 
-    /// Open a fresh staging DB at `<target>.tmp`, holding an exclusive advisory
-    /// lock on `<target>.lock` for the lifetime of the returned `Store`.
-    ///
-    /// Any prior staging file is removed first (including WAL/SHM sidecars).
-    /// Writes go into the staging DB until you call [`Store::swap_into_place`] to
-    /// atomically replace `target`. The lock serializes concurrent writers
-    /// (e.g. `skipper sync` racing the MCP server's watcher), preventing two
-    /// writers from clobbering each other's staging file.
-    ///
-    /// This call **blocks** if another writer holds the lock; for tests or
-    /// non-blocking probes, use [`Store::try_open_staging`].
+    /// Open a fresh staging DB at `<target>.tmp` under an exclusive
+    /// advisory lock on `<target>.lock`. Blocks if another writer holds
+    /// the lock; use [`Store::try_open_staging`] for a non-blocking probe.
+    /// Pair with [`Store::swap_into_place`] to publish atomically.
     pub fn open_staging(target: &Path) -> Result<Self> {
+        // The lock serializes concurrent writers (e.g. `skipper reindex`
+        // racing the MCP server's watcher) so they don't clobber each
+        // other's `.tmp` file. Any prior staging is removed first,
+        // including its WAL/SHM sidecars.
         Self::open_staging_inner(target, true)
     }
 
@@ -180,19 +177,15 @@ impl Store {
         Ok(store)
     }
 
-    /// Atomically replace `target` with the staging DB.
-    ///
-    /// Consumes the staging `Store` so the connection is closed before rename.
-    /// Any old WAL/SHM sidecars next to `target` are removed so a stale WAL
-    /// doesn't get reapplied on top of the new file.
-    ///
-    /// The staging lock is held across the rename — released only after the
-    /// new DB is in place. Otherwise a second writer arriving between the
-    /// `drop(self)` (which releases the lock) and the rename would wipe the
-    /// staging `.tmp` file via `remove_db_files` and the rename would fail
-    /// with `ENOENT`.
+    /// Atomically replace `target` with the staging DB and release the
+    /// staging lock. Consumes `self` so the SQLite connection is closed
+    /// before the rename.
     pub fn swap_into_place(mut self, target: &Path) -> Result<()> {
         let staging_path = self.path.clone();
+        // Hold the staging lock across the rename. If we released it
+        // before, a second writer arriving between `drop(self)` and the
+        // rename would wipe our `.tmp` file via `remove_db_files` (in
+        // `open_staging_inner`) and the rename would fail with ENOENT.
         let lock = self._lock.take();
         // Drop the SQLite connection (and the now-empty Store) to flush the
         // WAL and release any OS-level file handles before the rename. With
