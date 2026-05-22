@@ -19,14 +19,9 @@ pub fn ingest(scip_path: &Path, store: &Store, indexer_name: &str) -> Result<()>
     ingest_with_root(scip_path, store, indexer_name, None)
 }
 
-/// Same as `ingest`, but also reads source files under `workspace_root` to
-/// synthesize IMPL edges from `#[derive(Trait, …)]` attributes. rust-analyzer's
-/// SCIP emission walks source-file tokens and skips the synthetic impl blocks
-/// derive macros produce, so without this pass `impact_radius` on derive-heavy
-/// traits (e.g. `Serialize`, `Deserialize`) drastically undercounts implementors.
-///
-/// Pass `None` for `workspace_root` when ingesting a synthetic SCIP that has
-/// no on-disk source (the derive scan is a no-op in that case).
+/// Like `ingest`, but also reads source files under `workspace_root` to
+/// synthesize IMPL edges from `#[derive(...)]` attributes. Pass `None`
+/// when there is no on-disk source.
 pub fn ingest_with_root(
     scip_path: &Path,
     store: &Store,
@@ -222,14 +217,8 @@ fn ingest_index(
     Ok(())
 }
 
-/// Build a `symbol → first defining file` map by walking definition occurrences
-/// across all documents. Used by `synthesize_impl_edges` so that, given an
-/// `impl#[X][T]` symbol, we can recover the file the impl lives in and
-/// consult that file's import scope when resolving `T`.
-///
-/// Multiple definitions of the same symbol (rare but possible for re-exports
-/// or duplicate emissions) keep the first one seen — deterministic given
-/// SCIP's stable document ordering.
+/// `symbol → first defining file`. First-write-wins so the map is
+/// deterministic across SCIP's stable document ordering.
 fn build_sym_to_file(index: &Index) -> HashMap<&str, &str> {
     let mut sym_to_file: HashMap<&str, &str> = HashMap::new();
     for doc in &index.documents {
@@ -291,15 +280,8 @@ fn build_per_file_imports<'a>(
     imports
 }
 
-/// Resolve a name by consulting the file's own import scope first; fall back
-/// to the global name-based heuristic in `resolve_by_name`.
-///
-/// The fast path is the precise one: a `use foo::Bar` brings exactly one
-/// `Bar` into the file's scope, and that's almost certainly the `Bar` an
-/// `impl ... for Bar` or `#[derive(Bar)]` is referring to. The fallback path
-/// covers traits referenced without an explicit `use` (e.g. via fully
-/// qualified paths in source — `impl ::foo::Bar for ...` — which SCIP still
-/// names by simple identifier at the impl-block symbol level).
+/// Resolve a name via the file's own `use`-scope, falling back to
+/// `resolve_by_name`'s global heuristic.
 #[allow(clippy::too_many_arguments)]
 fn resolve_with_imports<'a>(
     name: &str,
@@ -329,16 +311,11 @@ fn resolve_with_imports<'a>(
     )
 }
 
-/// Scan each document's source file for `#[derive(Trait, …)]` over
-/// `struct|enum|union` items and emit one `KIND_IMPL` edge per (type, trait)
-/// pair. Necessary because rust-analyzer's SCIP walks source tokens and
-/// doesn't visit the synthetic impl blocks produced by `derive` macros, so
-/// these edges are otherwise lost.
-///
-/// Type resolution is exact: the type must be defined in the same file as
-/// the derive site (the derive lives directly above its target). Trait
-/// resolution reuses `resolve_by_name` with the same "prefer cross-crate
-/// trait, depreferred same-pkg" heuristic as `synthesize_impl_edges`.
+/// Emit one `KIND_IMPL` edge per `#[derive(Trait)]` over struct/enum/union
+/// items, parsed from source. rust-analyzer's SCIP doesn't visit these
+/// synthetic impl blocks, so without this pass derive-driven impls are
+/// missing. Type resolution is exact (same file as the derive); trait
+/// resolution reuses `resolve_with_imports`.
 fn synthesize_derive_impl_edges(
     index: &Index,
     sym_info: &HashMap<&str, &SymbolInformation>,
@@ -442,14 +419,9 @@ fn synthesize_derive_impl_edges(
     Ok(())
 }
 
-/// rust-analyzer's SCIP output emits no `is_implementation` relationship rows
-/// — instead it encodes impl blocks structurally in the symbol descriptor:
-/// `<pkg> module/path/impl#[ReceiverType][TraitName]…`. This walks all symbols,
-/// extracts those descriptors, resolves the receiver and trait to canonical
-/// symbol strings (by name, preferring same-package matches for the receiver
-/// and `Kind::Trait` for the trait), and emits one `KIND_IMPL` edge per
-/// impl-block: `receiver_type -> trait`. Reverse-BFS from a trait then yields
-/// all of its implementors, which is what `impact_radius` builds on.
+/// Emit one `KIND_IMPL` edge per `impl Trait for X` block, recovered
+/// from rust-analyzer's structural `impl#[X][T]` symbol descriptors
+/// (it emits no `is_implementation` relationships of its own).
 fn synthesize_impl_edges(
     sym_info: &HashMap<&str, &SymbolInformation>,
     by_name: &HashMap<&str, Vec<&str>>,
