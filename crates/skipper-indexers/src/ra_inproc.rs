@@ -14,6 +14,7 @@
 //! workspace mismatch fall through to the cold full-load path.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow};
@@ -32,6 +33,10 @@ use vfs::{AbsPathBuf, FileId, Vfs, VfsPath};
 
 pub struct RustAnalyzerInprocIndexer {
     state: Arc<Mutex<Option<InprocState>>>,
+    /// Bumped once each time `cold_load` runs (cold full index or
+    /// cold-fall-through from incremental). Exposed for tests that need a
+    /// deterministic way to check the warm path didn't silently fall back.
+    cold_loads: Arc<AtomicU64>,
     /// Optional fallback used when the in-process load fails at runtime
     /// (e.g. `load_workspace_at` returns an error due to toolchain drift,
     /// a corrupt `Cargo.lock`, an OOM during salsa cache prefill, etc.).
@@ -48,6 +53,7 @@ impl Default for RustAnalyzerInprocIndexer {
     fn default() -> Self {
         Self {
             state: Arc::new(Mutex::new(None)),
+            cold_loads: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "rust-analyzer")]
             fallback: crate::rust_analyzer::RustAnalyzerIndexer,
         }
@@ -60,6 +66,14 @@ impl RustAnalyzerInprocIndexer {
     /// (which falls through to cold load on stale state).
     fn fallback_disabled() -> bool {
         std::env::var_os("SKIPPER_RA_INPROC_NO_FALLBACK").is_some()
+    }
+
+    /// Number of cold loads performed by this indexer instance. Bumps on
+    /// every `index` call and on every cold-fall-through from
+    /// `index_incremental`. Test hook: stays flat across a successful warm
+    /// sync.
+    pub fn cold_load_count(&self) -> u64 {
+        self.cold_loads.load(Ordering::Relaxed)
     }
 }
 
@@ -85,10 +99,11 @@ impl Indexer for RustAnalyzerInprocIndexer {
 
     async fn index(&self, workspace: &Path, out_dir: &Path) -> Result<PathBuf> {
         let state = self.state.clone();
+        let cold_loads = self.cold_loads.clone();
         let workspace_owned = workspace.to_path_buf();
         let out_dir_owned = out_dir.to_path_buf();
         let result = tokio::task::spawn_blocking(move || {
-            index_blocking(&state, &workspace_owned, &out_dir_owned)
+            index_blocking(&state, &cold_loads, &workspace_owned, &out_dir_owned)
         })
         .await
         .map_err(|e| anyhow!("ra-inproc index task panicked: {e}"))?;
@@ -102,11 +117,18 @@ impl Indexer for RustAnalyzerInprocIndexer {
         out_dir: &Path,
     ) -> Result<PathBuf> {
         let state = self.state.clone();
+        let cold_loads = self.cold_loads.clone();
         let workspace_owned = workspace.to_path_buf();
         let changed_owned = changed.to_vec();
         let out_dir_owned = out_dir.to_path_buf();
         let result = tokio::task::spawn_blocking(move || {
-            incremental_blocking(&state, &workspace_owned, &changed_owned, &out_dir_owned)
+            incremental_blocking(
+                &state,
+                &cold_loads,
+                &workspace_owned,
+                &changed_owned,
+                &out_dir_owned,
+            )
         })
         .await
         .map_err(|e| anyhow!("ra-inproc incremental task panicked: {e}"))?;
@@ -179,20 +201,27 @@ impl RustAnalyzerInprocIndexer {
 
 fn index_blocking(
     state: &Arc<Mutex<Option<InprocState>>>,
+    cold_loads: &AtomicU64,
     workspace: &Path,
     out_dir: &Path,
 ) -> Result<PathBuf> {
     // Drop any stale state before loading so peak memory stays at ~1
     // InprocState rather than 2.
     *state.lock().expect("ra-inproc state mutex poisoned") = None;
-    let (new_state, scip_path) = cold_load(workspace, out_dir)?;
+    let (new_state, scip_path) = cold_load(cold_loads, workspace, out_dir)?;
     *state.lock().expect("ra-inproc state mutex poisoned") = Some(new_state);
     Ok(scip_path)
 }
 
 /// Cold-load the workspace and emit a fresh SCIP. Pure: no lock interaction —
-/// callers install the returned `InprocState` themselves.
-fn cold_load(workspace: &Path, out_dir: &Path) -> Result<(InprocState, PathBuf)> {
+/// callers install the returned `InprocState` themselves. Bumps `cold_loads`
+/// so tests can confirm a warm sync didn't fall back.
+fn cold_load(
+    cold_loads: &AtomicU64,
+    workspace: &Path,
+    out_dir: &Path,
+) -> Result<(InprocState, PathBuf)> {
+    cold_loads.fetch_add(1, Ordering::Relaxed);
     info!("ra-inproc: loading workspace at {}", workspace.display());
     let start = std::time::Instant::now();
 
@@ -292,6 +321,7 @@ fn parse_features_env() -> project_model::CargoFeatures {
 
 fn incremental_blocking(
     state: &Arc<Mutex<Option<InprocState>>>,
+    cold_loads: &AtomicU64,
     workspace: &Path,
     changed: &[PathBuf],
     out_dir: &Path,
@@ -339,7 +369,7 @@ fn incremental_blocking(
         // ~1 InprocState rather than 2.
         *guard = None;
         drop(guard);
-        let (new_state, scip_path) = cold_load(workspace, out_dir)?;
+        let (new_state, scip_path) = cold_load(cold_loads, workspace, out_dir)?;
         *state.lock().expect("ra-inproc state mutex poisoned") = Some(new_state);
         return Ok(scip_path);
     }

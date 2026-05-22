@@ -1,26 +1,20 @@
-//! Acceptance test for Phase 6 — warm incremental `ra_ap_*` sync.
+//! Acceptance test for warm incremental `ra_ap_*` sync.
 //!
-//! Cold-loads a tiny throwaway crate in a tempdir, then edits one source
-//! file and calls `index_incremental` on the **same** indexer instance so
-//! the warm `AnalysisHost` + `Vfs` stashed in `self.state` get reused.
-//! Asserts that:
+//! Cold-loads a tiny throwaway crate, edits a source file, then calls
+//! `index_incremental` on the **same** indexer instance so the warm
+//! `AnalysisHost` + `Vfs` stashed in `self.state` get reused. Asserts:
 //!   1. The post-incremental store reflects the edit (new symbol appears,
 //!      old symbol disappears).
-//!   2. The warm sync is dramatically faster than the cold load — a sanity
-//!      check that we're actually hitting the salsa-cached path instead of
-//!      silently falling through to a full reload.
-//!
-//! We use a synthetic crate, not a fixture submodule: the warm-vs-cold
-//! ratio is what matters here, and a tiny crate keeps the test fast in CI
-//! (cold ~3s, warm <500ms on dev hardware).
+//!   2. `RustAnalyzerInprocIndexer::cold_load_count` stays at 1 across the
+//!      warm sync — proving we hit the salsa-cached path instead of silently
+//!      cold-falling-through. (Replaces an earlier wall-time ratio assertion
+//!      that was flaky on loaded CI.)
 //!
 //! Gated to `ra-inproc` so the test is invisible without the feature.
-//! Not `#[ignore]` — it should run by default to catch regressions.
 
 #![cfg(feature = "ra-inproc")]
 
 use std::path::Path;
-use std::time::Instant;
 
 use skipper_indexers::Indexer;
 use skipper_indexers::ra_inproc::RustAnalyzerInprocIndexer;
@@ -76,11 +70,10 @@ fn warm_incremental_reflects_edit() {
     // --- Cold path: full index() builds and stashes warm state.
     let cold_dir = tmp.path().join("cold");
     std::fs::create_dir_all(&cold_dir).expect("mkdir cold");
-    let cold_start = Instant::now();
     let cold_scip = rt
         .block_on(indexer.index(workspace, &cold_dir))
         .expect("cold index");
-    let cold_elapsed = cold_start.elapsed();
+    assert_eq!(indexer.cold_load_count(), 1, "expected exactly one cold load");
 
     let cold_store = ingest_into_store(
         &cold_scip,
@@ -97,11 +90,17 @@ fn warm_incremental_reflects_edit() {
     // --- Warm path: same indexer instance, so self.state is reused.
     let warm_dir = tmp.path().join("warm");
     std::fs::create_dir_all(&warm_dir).expect("mkdir warm");
-    let warm_start = Instant::now();
     let warm_scip = rt
         .block_on(indexer.index_incremental(workspace, std::slice::from_ref(&lib_rs), &warm_dir))
         .expect("warm incremental");
-    let warm_elapsed = warm_start.elapsed();
+    // The whole point of the warm path is that it does NOT cold-fall-through.
+    // A wall-time ratio used to gatekeep this and was flaky on loaded CI;
+    // the instrumentation counter is deterministic instead.
+    assert_eq!(
+        indexer.cold_load_count(),
+        1,
+        "warm sync should reuse the warm state, not cold-fall-through"
+    );
 
     let warm_store = ingest_into_store(
         &warm_scip,
@@ -111,22 +110,6 @@ fn warm_incremental_reflects_edit() {
     );
     assert_node_exists(&warm_store, "renamed_function");
     assert_node_absent(&warm_store, "original_function");
-
-    eprintln!(
-        "inproc_warm: cold={cold_elapsed:?} warm={warm_elapsed:?} (workspace at {})",
-        workspace.display()
-    );
-
-    // The cold load includes `cargo metadata` + sysroot discovery + proc-macro
-    // server startup — even for an empty crate that's a few seconds. The warm
-    // path skips all of that. A 4x speedup is a conservative floor that
-    // catches "warm path silently falling through to cold reload" while
-    // tolerating noisy CI hosts.
-    assert!(
-        warm_elapsed * 4 < cold_elapsed,
-        "warm sync ({warm_elapsed:?}) should be substantially faster than cold ({cold_elapsed:?}); \
-         the warm path is probably falling through to a full reload"
-    );
 }
 
 /// New file appearing in the workspace must trigger cold-load even when
