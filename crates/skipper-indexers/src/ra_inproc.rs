@@ -182,6 +182,17 @@ fn index_blocking(
     workspace: &Path,
     out_dir: &Path,
 ) -> Result<PathBuf> {
+    // Drop any stale state before loading so peak memory stays at ~1
+    // InprocState rather than 2.
+    *state.lock().expect("ra-inproc state mutex poisoned") = None;
+    let (new_state, scip_path) = cold_load(workspace, out_dir)?;
+    *state.lock().expect("ra-inproc state mutex poisoned") = Some(new_state);
+    Ok(scip_path)
+}
+
+/// Cold-load the workspace and emit a fresh SCIP. Pure: no lock interaction —
+/// callers install the returned `InprocState` themselves.
+fn cold_load(workspace: &Path, out_dir: &Path) -> Result<(InprocState, PathBuf)> {
     info!("ra-inproc: loading workspace at {}", workspace.display());
     let start = std::time::Instant::now();
 
@@ -189,9 +200,6 @@ fn index_blocking(
         .canonicalize()
         .with_context(|| format!("canonicalize {}", workspace.display()))?;
     let root = AbsPathBuf::assert_utf8(abs_workspace).normalize();
-
-    // Drop any stale state before loading a fresh workspace.
-    *state.lock().expect("ra-inproc state mutex poisoned") = None;
 
     // CargoConfig defaults skip sysroot discovery and `#[cfg(test)]` code,
     // which leaves a lot of edges on the table compared to what
@@ -238,13 +246,14 @@ fn index_blocking(
     let host = AnalysisHost::with_database(db);
     let scip_path = emit_scip(&host, &vfs, &root, out_dir)?;
 
-    *state.lock().expect("ra-inproc state mutex poisoned") = Some(InprocState {
-        workspace: root,
-        host,
-        vfs,
-    });
-
-    Ok(scip_path)
+    Ok((
+        InprocState {
+            workspace: root,
+            host,
+            vfs,
+        },
+        scip_path,
+    ))
 }
 
 /// Parses `SKIPPER_CARGO_FEATURES` into a `CargoFeatures` selection.
@@ -300,103 +309,101 @@ fn incremental_blocking(
         .iter()
         .any(|p| is_workspace_manifest_change(workspace, p));
 
-    {
-        let mut guard = state.lock().expect("ra-inproc state mutex poisoned");
-        let stale = guard.as_ref().is_none_or(|s| s.workspace != root);
-        if stale || crate_graph_changed {
-            // Drop stale state so index_blocking starts fresh.
-            *guard = None;
-            drop(guard);
-            if crate_graph_changed {
-                info!("ra-inproc: crate-graph change detected, cold-loading workspace");
-            } else {
-                info!("ra-inproc: cold-loading (no warm state for this workspace)");
+    let mut guard = state.lock().expect("ra-inproc state mutex poisoned");
+
+    // Decide cold-fall-through vs warm sync under a single lock acquisition.
+    //
+    // New-file detection note: `Vfs::set_file_contents` auto-allocates a
+    // FileId for any unseen path, but the source-root partition is baked in
+    // at `load_workspace_at` time and isn't re-derived on incremental sync.
+    // A new .rs file that creates a fresh crate (or otherwise lives outside
+    // any existing source root) would become a FileId nobody owns — its
+    // contents are visible via FileText but no crate or module references
+    // it, so it has zero semantic effect. `Vfs::file_id` returns None for
+    // such paths, so we cold-fall-through to let `load_workspace_at` rebuild
+    // the partition with the new file in place.
+    let cold_reason: Option<String> = if crate_graph_changed {
+        Some("crate-graph change detected".to_string())
+    } else {
+        match guard.as_ref() {
+            None => Some("no warm state for this workspace".to_string()),
+            Some(s) if s.workspace != root => Some("workspace mismatch".to_string()),
+            Some(s) => any_new_file(&s.vfs, workspace, changed)
+                .map(|f| format!("new file detected ({f})")),
+        }
+    };
+
+    if let Some(reason) = cold_reason {
+        info!("ra-inproc: {reason}; cold-loading workspace");
+        // Free the existing state before loading so peak memory stays at
+        // ~1 InprocState rather than 2.
+        *guard = None;
+        drop(guard);
+        let (new_state, scip_path) = cold_load(workspace, out_dir)?;
+        *state.lock().expect("ra-inproc state mutex poisoned") = Some(new_state);
+        return Ok(scip_path);
+    }
+
+    // `cold_reason == None` implies `guard` is `Some(_)` with a matching
+    // workspace — fall through to the warm sync without an `expect`.
+    let Some(st) = guard.as_mut() else {
+        unreachable!("cold_reason==None implies state is populated");
+    };
+
+    let start = std::time::Instant::now();
+    let mut change = ChangeWithProcMacros::default();
+
+    for path in changed {
+        let Some((abs, vfs_path)) = resolve_changed_path(workspace, path) else {
+            warn!(
+                "ra-inproc: skipping unresolvable changed path: {}",
+                path.display()
+            );
+            continue;
+        };
+
+        match std::fs::read(&abs) {
+            Ok(bytes) => {
+                st.vfs.set_file_contents(vfs_path, Some(bytes));
             }
-            return index_blocking(state, workspace, out_dir);
-        }
-
-        // New file detection. `Vfs::set_file_contents` auto-allocates a
-        // FileId for any unseen path, but the source-root partition is
-        // baked in at `load_workspace_at` time and isn't re-derived on
-        // incremental sync. A new .rs file that creates a fresh crate
-        // (or otherwise lives outside any existing source root) would
-        // become a FileId nobody owns — its contents are visible via
-        // FileText but no crate or module references it, so it has zero
-        // semantic effect. Detect "first time we've seen this path" and
-        // cold-fall-through; load_workspace_at then rebuilds the
-        // partition with the new file in place.
-        //
-        // We detect via `Vfs::file_id` — None means the path was never
-        // registered with the Vfs, so this is a brand-new file (or one
-        // that's been re-created after our prior state was dropped).
-        if let Some(st) = guard.as_ref()
-            && let Some(reason) = any_new_file(&st.vfs, workspace, changed)
-        {
-            info!("ra-inproc: new file detected ({reason}); cold-loading");
-            *guard = None;
-            drop(guard);
-            return index_blocking(state, workspace, out_dir);
-        }
-
-        let st = guard.as_mut().expect("checked just above");
-
-        let start = std::time::Instant::now();
-        let mut change = ChangeWithProcMacros::default();
-
-        for path in changed {
-            let Some((abs, vfs_path)) = resolve_changed_path(workspace, path) else {
-                warn!(
-                    "ra-inproc: skipping unresolvable changed path: {}",
-                    path.display()
-                );
-                continue;
-            };
-
-            match std::fs::read(&abs) {
-                Ok(bytes) => {
-                    st.vfs.set_file_contents(vfs_path, Some(bytes));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    st.vfs.set_file_contents(vfs_path, None);
-                }
-                Err(e) => return Err(anyhow!("read {}: {e}", abs.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                st.vfs.set_file_contents(vfs_path, None);
             }
+            Err(e) => return Err(anyhow!("read {}: {e}", abs.display())),
         }
+    }
 
-        let mut applied_any = false;
-        for (_, file) in st.vfs.take_changes() {
-            match file.change {
-                vfs::Change::Create(v, _) | vfs::Change::Modify(v, _) => {
-                    match String::from_utf8(v) {
-                        Ok(text) => {
-                            change.change_file(file.file_id, Some(text));
-                            applied_any = true;
-                        }
-                        Err(_) => warn!(
-                            "ra-inproc: non-utf8 contents for file_id {:?}, skipping",
-                            file.file_id
-                        ),
-                    }
-                }
-                vfs::Change::Delete => {
-                    change.change_file(file.file_id, None);
+    let mut applied_any = false;
+    for (_, file) in st.vfs.take_changes() {
+        match file.change {
+            vfs::Change::Create(v, _) | vfs::Change::Modify(v, _) => match String::from_utf8(v) {
+                Ok(text) => {
+                    change.change_file(file.file_id, Some(text));
                     applied_any = true;
                 }
+                Err(_) => warn!(
+                    "ra-inproc: non-utf8 contents for file_id {:?}, skipping",
+                    file.file_id
+                ),
+            },
+            vfs::Change::Delete => {
+                change.change_file(file.file_id, None);
+                applied_any = true;
             }
         }
-
-        if applied_any {
-            st.host.apply_change(change);
-        }
-
-        let scip_path = emit_scip(&st.host, &st.vfs, &st.workspace, out_dir)?;
-        info!(
-            "ra-inproc: warm incremental sync ({} files) in {:?}",
-            changed.len(),
-            start.elapsed()
-        );
-        Ok(scip_path)
     }
+
+    if applied_any {
+        st.host.apply_change(change);
+    }
+
+    let scip_path = emit_scip(&st.host, &st.vfs, &st.workspace, out_dir)?;
+    info!(
+        "ra-inproc: warm incremental sync ({} files) in {:?}",
+        changed.len(),
+        start.elapsed()
+    );
+    Ok(scip_path)
 }
 
 /// Walks `changed` paths looking for one that's brand new to the Vfs.
