@@ -128,17 +128,16 @@ fn ingest_index(
                 let ref_line = occ.range[0];
                 if let Some(enc) = enclosing_def(&def_lines, &occ.enclosing_range, ref_line)
                     && enc != occ.symbol.as_str()
+                    && let Some(src) = try_resolve_nonlocal(enc, &sym_info)
+                    && src != occ.symbol.as_str()
                 {
-                    let src = resolve_to_nonlocal(enc, &sym_info);
-                    if src != occ.symbol.as_str() && !scip::symbol::is_local_symbol(src) {
-                        store.upsert_edge(EdgeRef {
-                            src,
-                            dst: &occ.symbol,
-                            kind: KIND_CALL,
-                            file: Some(&doc.relative_path),
-                            line: Some(ref_line),
-                        })?;
-                    }
+                    store.upsert_edge(EdgeRef {
+                        src,
+                        dst: &occ.symbol,
+                        kind: KIND_CALL,
+                        file: Some(&doc.relative_path),
+                        line: Some(ref_line),
+                    })?;
                 }
             }
         }
@@ -682,41 +681,36 @@ fn rel_kinds(is_impl: bool, is_type_def: bool, is_ref: bool) -> [Option<i32>; 3]
     ]
 }
 
-/// Walk `sym.enclosing_symbol` repeatedly until we land on a non-`local`
-/// symbol or run out of chain. `local N` SCIP symbols (closure bodies,
-/// async blocks, macro expansions) have no navigable identity — their
-/// `SymbolInformation.enclosing_symbol` points to the nearest containing
-/// function or method, which is what users actually want for callers.
+/// Walk `sym.enclosing_symbol` until we land on a non-`local` SCIP symbol,
+/// or return `None` if the chain dead-ends in another local. `local N`
+/// SCIP symbols (closure bodies, async blocks, macro expansions) have no
+/// navigable identity, so callers want the nearest enclosing function or
+/// method instead.
 ///
-/// Returns the original `sym` if it isn't local, or if the chain dead-ends
-/// at another local (no recorded enclosing symbol). The caller checks the
-/// result is non-local before emitting an edge.
-///
-/// Cycle-guarded with a small visited set in case rust-analyzer ever emits
-/// a self-referential chain.
-fn resolve_to_nonlocal<'a>(
+/// If `sym` is already non-local, returns `Some(sym)`. Cycle-guarded with
+/// a small visited set in case rust-analyzer ever emits a self-referential
+/// chain.
+fn try_resolve_nonlocal<'a>(
     sym: &'a str,
     sym_info: &HashMap<&'a str, &'a SymbolInformation>,
-) -> &'a str {
+) -> Option<&'a str> {
     if !scip::symbol::is_local_symbol(sym) {
-        return sym;
+        return Some(sym);
     }
     let mut cur = sym;
     let mut visited: HashSet<&str> = HashSet::new();
     while scip::symbol::is_local_symbol(cur) {
         if !visited.insert(cur) {
-            return cur;
+            return None;
         }
-        let Some(si) = sym_info.get(cur) else {
-            return cur;
-        };
+        let si = sym_info.get(cur)?;
         let next = si.enclosing_symbol.as_str();
         if next.is_empty() {
-            return cur;
+            return None;
         }
         cur = next;
     }
-    cur
+    Some(cur)
 }
 
 // Returns the symbol of the definition that encloses `ref_line`.
@@ -906,7 +900,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_to_nonlocal_walks_chain_to_function() {
+    fn try_resolve_nonlocal_walks_chain_to_function() {
         use scip::types::SymbolInformation;
         let main_fn = "rust-analyzer cargo myapp 0.0.0 main().";
         let async_block = SymbolInformation {
@@ -924,24 +918,24 @@ mod tests {
             ("local 0", &async_block),
             ("local 1", &closure),
         ]);
-        assert_eq!(resolve_to_nonlocal("local 0", &sym_info), main_fn);
-        assert_eq!(resolve_to_nonlocal("local 1", &sym_info), main_fn);
-        // Non-local input passes through.
-        assert_eq!(resolve_to_nonlocal(main_fn, &sym_info), main_fn);
+        assert_eq!(try_resolve_nonlocal("local 0", &sym_info), Some(main_fn));
+        assert_eq!(try_resolve_nonlocal("local 1", &sym_info), Some(main_fn));
+        // Non-local input passes through unchanged.
+        assert_eq!(try_resolve_nonlocal(main_fn, &sym_info), Some(main_fn));
     }
 
     #[test]
-    fn resolve_to_nonlocal_dead_end_returns_last_local() {
+    fn try_resolve_nonlocal_dead_end_returns_none() {
         use scip::types::SymbolInformation;
-        // Top-level local with no enclosing_symbol — caller will see a local
-        // result and skip the edge emission.
+        // Top-level local with no enclosing_symbol — no non-local exists, so
+        // the resolver returns None and the caller skips edge emission.
         let orphan = SymbolInformation {
             symbol: "local 0".into(),
             enclosing_symbol: String::new(),
             ..Default::default()
         };
         let sym_info: HashMap<&str, &SymbolInformation> = HashMap::from([("local 0", &orphan)]);
-        assert_eq!(resolve_to_nonlocal("local 0", &sym_info), "local 0");
+        assert_eq!(try_resolve_nonlocal("local 0", &sym_info), None);
     }
 
     #[test]
