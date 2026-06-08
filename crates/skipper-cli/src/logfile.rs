@@ -77,7 +77,7 @@ pub fn prune_old_index_logs(keep: usize) {
             Some((mtime, e.path()))
         })
         .collect();
-    entries.sort_by(|a, b| b.0.cmp(&a.0)); // newest first
+    entries.sort_by_key(|e| std::cmp::Reverse(e.0)); // newest first
     for (_, path) in entries.into_iter().skip(keep) {
         if let Err(e) = std::fs::remove_file(&path) {
             tracing::warn!(error = %e, path = %path.display(), "could not remove old log");
