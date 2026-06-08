@@ -18,14 +18,17 @@ Rules of thumb:
 - Use `skipper_*` for **structural** questions (definition, callers, edges).
   Use `grep`/`rtk grep` only for **literal-text** matches (string contents,
   comments, log messages).
-- Trust the results — they come from rust-analyzer's SCIP output. Do not
-  re-verify with grep.
+- Trust the results — they come from a SCIP indexer (rust-analyzer for Rust,
+  scip-python for Python). Do not re-verify with grep.
 - `skipper_context` is one call; don't chain `skipper_search` + `skipper_node`
   when you just need context for an area.
 - The watcher debounces ~500ms behind writes; if you just edited a file,
   give it a moment before re-querying (or run `skipper reindex`).
 - If `.skipper/skipper.db` is missing, the server returns "not initialized."
   Run `skipper index .` from the workspace root.
+- Language is detected from the workspace root: `Cargo.toml` → Rust
+  (rust-analyzer), `pyproject.toml`/`setup.py`/`requirements.txt`/`.py` →
+  Python (needs `scip-python` on `PATH`: `npm install -g @sourcegraph/scip-python`).
 
 <!-- rtk-instructions v2 -->
 # RTK (Rust Token Killer) - Token-Optimized Commands
