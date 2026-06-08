@@ -21,6 +21,10 @@ impl Indexer for RustAnalyzerBinaryIndexer {
         &["rs"]
     }
 
+    fn emits_rust_impl_descriptors(&self) -> bool {
+        true
+    }
+
     async fn index(&self, workspace: &Path, out_dir: &Path) -> Result<PathBuf> {
         check_rust_analyzer()?;
 

@@ -6,10 +6,13 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["ra-binary"]
+default = ["ra-binary", "scip-python"]
 # Binary `rust-analyzer scip` subprocess indexer. Lightweight to build —
 # just shells out to a `rust-analyzer` binary already on PATH.
 ra-binary = []
+# `scip-python` subprocess indexer. Like ra-binary, a thin shell-out (no extra
+# build-time deps) — it just needs `scip-python` on PATH at index time.
+scip-python = []
 # In-process rust-analyzer via the ra_ap_* library crates. Heavy build-time
 # cost (pulls salsa, chalk, etc.) but enables warm incremental indexing.
 # When both indexers are compiled in, ra-inproc is listed first in
@@ -37,3 +40,6 @@ vfs = { workspace = true, optional = true }
 project-model = { workspace = true, optional = true }
 rustc-hash = { workspace = true, optional = true }
 scip = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile = "3"

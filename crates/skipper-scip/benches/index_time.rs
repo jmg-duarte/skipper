@@ -79,6 +79,7 @@ fn bench_ingest(c: &mut Criterion) {
                             black_box(scip_path),
                             black_box(&store),
                             black_box(indexer.name()),
+                            black_box(indexer.emits_rust_impl_descriptors()),
                             black_box(Some(fixture_root.as_path())),
                             &skipper_store::NoopProgress,
                         )

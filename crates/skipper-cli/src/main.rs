@@ -23,7 +23,7 @@ use progress::IndicatifProgress;
 #[command(
     name = "skipper",
     version,
-    about = "Local code knowledge graph for Rust workspaces"
+    about = "Local code knowledge graph for Rust and Python workspaces"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -33,7 +33,7 @@ struct Cli {
 /// Workspace path shared by subcommands that run the indexer.
 #[derive(Args)]
 struct WorkspaceArg {
-    /// Path to the workspace root (must contain Cargo.toml)
+    /// Path to the workspace root (e.g. a Cargo.toml or pyproject.toml dir)
     #[arg(default_value = ".")]
     path: PathBuf,
 }
@@ -48,7 +48,7 @@ struct DbArg {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Index a Rust workspace into .skipper/skipper.db
+    /// Index a workspace (Rust or Python) into .skipper/skipper.db
     Index {
         #[command(flatten)]
         workspace: WorkspaceArg,
@@ -262,6 +262,7 @@ async fn run_index(
         &scip_path,
         &staging,
         indexer.name(),
+        indexer.emits_rust_impl_descriptors(),
         Some(&workspace),
         progress.as_ref(),
     )?;

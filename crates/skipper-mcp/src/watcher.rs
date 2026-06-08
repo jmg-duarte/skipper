@@ -304,6 +304,7 @@ async fn sync_once(
         &scip_path,
         &staging,
         indexer.name(),
+        indexer.emits_rust_impl_descriptors(),
         Some(workspace),
         &skipper_store::NoopProgress,
     )

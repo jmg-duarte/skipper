@@ -70,6 +70,8 @@ fn serde_impl_edges_synthesized() {
         &scip,
         &store,
         "rust-analyzer/binary",
+        // rust-analyzer SCIP — exercise the impl#/derive synthesis passes.
+        true,
         workspace_root,
         &skipper_store::NoopProgress,
     )

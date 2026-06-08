@@ -37,11 +37,17 @@ pub fn indexed(name: &'static str) -> &'static FixtureStore {
     static SERDE: OnceLock<FixtureStore> = OnceLock::new();
     static RIPGREP: OnceLock<FixtureStore> = OnceLock::new();
     static TOKIO: OnceLock<FixtureStore> = OnceLock::new();
+    static ITSDANGEROUS: OnceLock<FixtureStore> = OnceLock::new();
+    static REQUESTS: OnceLock<FixtureStore> = OnceLock::new();
+    static DJANGO: OnceLock<FixtureStore> = OnceLock::new();
 
     let cell = match name {
         "serde" => &SERDE,
         "ripgrep" => &RIPGREP,
         "tokio" => &TOKIO,
+        "itsdangerous" => &ITSDANGEROUS,
+        "requests" => &REQUESTS,
+        "django" => &DJANGO,
         other => panic!("unknown fixture: {other}"),
     };
     cell.get_or_init(|| match build(name) {
@@ -135,6 +141,7 @@ fn build_with(name: &str, indexer: &dyn Indexer) -> Result<FixtureStore> {
         &scip_path,
         &store,
         indexer.name(),
+        indexer.emits_rust_impl_descriptors(),
         Some(&fixture),
         &skipper_store::NoopProgress,
     )
@@ -145,7 +152,13 @@ fn build_with(name: &str, indexer: &dyn Indexer) -> Result<FixtureStore> {
 
 fn ensure_fixture(name: &str) -> Result<PathBuf> {
     let fixture = fixture_path(name);
-    if !fixture.join("Cargo.toml").is_file() {
+    // An uninitialized submodule leaves an empty directory; a populated one has
+    // files. Check for any entry rather than a language-specific marker (e.g.
+    // `Cargo.toml`) so the helper serves Rust and Python fixtures alike.
+    let initialized = std::fs::read_dir(&fixture)
+        .map(|mut d| d.next().is_some())
+        .unwrap_or(false);
+    if !initialized {
         anyhow::bail!(
             "fixture {name} not initialized at {}; run `git submodule update --init --recursive`",
             fixture.display()

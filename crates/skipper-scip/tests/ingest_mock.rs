@@ -25,6 +25,12 @@ impl Indexer for MockIndexer {
         &["rs"]
     }
 
+    // The golden fixture is real rust-analyzer SCIP, so it carries
+    // `impl#[X][T]` descriptors — declare the capability so synthesis runs.
+    fn emits_rust_impl_descriptors(&self) -> bool {
+        true
+    }
+
     async fn index(&self, _workspace: &Path, out_dir: &Path) -> Result<PathBuf> {
         let dst = out_dir.join("index.scip");
         tokio::fs::copy(GOLDEN_SCIP, &dst).await?;
@@ -43,7 +49,13 @@ async fn ingest_through_mock_indexer_populates_store() {
         .await
         .expect("mock index() should copy the golden SCIP");
 
-    skipper_scip::ingest(&scip_path, &store, indexer.name()).expect("ingest should succeed");
+    skipper_scip::ingest(
+        &scip_path,
+        &store,
+        indexer.name(),
+        indexer.emits_rust_impl_descriptors(),
+    )
+    .expect("ingest should succeed");
 
     let nodes = store.node_count().unwrap();
     let edges = store.edge_count().unwrap();

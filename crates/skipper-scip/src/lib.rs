@@ -15,13 +15,32 @@ const KIND_REFERENCE: i32 = 4;
 const ROLE_DEFINITION: i32 = 1;
 const ROLE_IMPORT: i32 = 2;
 
-pub fn ingest(scip_path: &Path, store: &Store, indexer_name: &str) -> Result<()> {
-    ingest_with_root(scip_path, store, indexer_name, None, &NoopProgress)
+pub fn ingest(
+    scip_path: &Path,
+    store: &Store,
+    indexer_name: &str,
+    synthesize_rust_impls: bool,
+) -> Result<()> {
+    ingest_with_root(
+        scip_path,
+        store,
+        indexer_name,
+        synthesize_rust_impls,
+        None,
+        &NoopProgress,
+    )
 }
 
 /// Like `ingest`, but also reads source files under `workspace_root` to
 /// synthesize IMPL edges from `#[derive(...)]` attributes. Pass `None`
 /// when there is no on-disk source.
+///
+/// `synthesize_rust_impls` selects whether to run the rust-analyzer-specific
+/// passes that recover IMPL edges from `impl#[X][T]` descriptors and
+/// `#[derive(...)]` source — see [`Indexer::emits_rust_impl_descriptors`] in
+/// `skipper-indexers`, which the caller consults to set this. Standard SCIP
+/// (scip-python, …) emits `is_implementation` relationships directly and
+/// passes `false`. `indexer_name` is recorded as node provenance only.
 ///
 /// `progress` receives one `tick(1)` per SCIP document so callers can show a
 /// real progress bar over the dominant ingest loop. Pass [`NoopProgress`]
@@ -30,6 +49,7 @@ pub fn ingest_with_root(
     scip_path: &Path,
     store: &Store,
     indexer_name: &str,
+    synthesize_rust_impls: bool,
     workspace_root: Option<&Path>,
     progress: &dyn Progress,
 ) -> Result<()> {
@@ -43,7 +63,14 @@ pub fn ingest_with_root(
 
     // RAII: if ingest_index returns Err, `tx` drops here and rolls back.
     let tx = store.transaction()?;
-    ingest_index(&index, store, indexer_name, workspace_root, progress)?;
+    ingest_index(
+        &index,
+        store,
+        indexer_name,
+        synthesize_rust_impls,
+        workspace_root,
+        progress,
+    )?;
     tx.commit()
 }
 
@@ -51,6 +78,7 @@ fn ingest_index(
     index: &Index,
     store: &Store,
     indexer: &str,
+    synthesize_rust_impls: bool,
     workspace_root: Option<&Path>,
     progress: &dyn Progress,
 ) -> Result<()> {
@@ -196,30 +224,40 @@ fn ingest_index(
         }
     }
 
-    let sym_to_file = build_sym_to_file(index);
-    let per_file_imports = build_per_file_imports(index, &sym_info);
+    // The two synthesis passes below decode rust-analyzer-specific SCIP:
+    // `synthesize_impl_edges` reads `impl#[X][T]` symbol descriptors, and
+    // `synthesize_derive_impl_edges` parses `#[derive(...)]` from Rust source.
+    // Neither is meaningful for SCIP from other indexers (scip-python,
+    // scip-typescript) — those emit standard relationship edges, already
+    // handled above. The caller decides via the indexer's
+    // `emits_rust_impl_descriptors()` capability, so we never scan for
+    // descriptors that can't appear or Rust-parse e.g. `.py` files.
+    if synthesize_rust_impls {
+        let sym_to_file = build_sym_to_file(index);
+        let per_file_imports = build_per_file_imports(index, &sym_info);
 
-    // display-name → candidate symbols. Built once and shared between
-    // `synthesize_impl_edges` and `synthesize_derive_impl_edges`, both of
-    // which feed it into `resolve_with_imports` for trait/receiver lookup.
-    let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (sym, si) in &sym_info {
-        let n = si.display_name.as_str();
-        if !n.is_empty() && !scip::symbol::is_local_symbol(sym) {
-            by_name.entry(n).or_default().push(sym);
+        // display-name → candidate symbols. Built once and shared between
+        // `synthesize_impl_edges` and `synthesize_derive_impl_edges`, both of
+        // which feed it into `resolve_with_imports` for trait/receiver lookup.
+        let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (sym, si) in &sym_info {
+            let n = si.display_name.as_str();
+            if !n.is_empty() && !scip::symbol::is_local_symbol(sym) {
+                by_name.entry(n).or_default().push(sym);
+            }
         }
-    }
 
-    synthesize_impl_edges(&sym_info, &by_name, &sym_to_file, &per_file_imports, store)?;
-    if let Some(root) = workspace_root {
-        synthesize_derive_impl_edges(
-            index,
-            &sym_info,
-            &by_name,
-            &per_file_imports,
-            root,
-            store,
-        )?;
+        synthesize_impl_edges(&sym_info, &by_name, &sym_to_file, &per_file_imports, store)?;
+        if let Some(root) = workspace_root {
+            synthesize_derive_impl_edges(
+                index,
+                &sym_info,
+                &by_name,
+                &per_file_imports,
+                root,
+                store,
+            )?;
+        }
     }
 
     Ok(())
@@ -925,5 +963,49 @@ mod tests {
             Some("serde")
         );
         assert_eq!(pkg_of("local 0"), None);
+    }
+
+    #[test]
+    fn synthesize_rust_impls_flag_gates_impl_synthesis() {
+        use scip::types::symbol_information::Kind;
+        use scip::types::{Index, SymbolInformation};
+
+        // A synthetic index carrying a rust-analyzer-style `impl#[A][B]`
+        // descriptor plus the `A` struct and `B` trait it references. With the
+        // synthesis flag on, `synthesize_impl_edges` resolves this to one IMPL
+        // edge A→B; with it off (non-Rust SCIP) the pass is skipped — no edge.
+        let a_sym = "rust-analyzer cargo foo 1.0.0 A#";
+        let b_sym = "rust-analyzer cargo foo 1.0.0 B#";
+        let impl_sym = "rust-analyzer cargo foo 1.0.0 impl#[A][B]";
+        let mk = |symbol: &str, name: &str, kind: Kind| SymbolInformation {
+            symbol: symbol.to_owned(),
+            display_name: name.to_owned(),
+            kind: kind.into(),
+            ..Default::default()
+        };
+        let index = Index {
+            external_symbols: vec![
+                mk(a_sym, "A", Kind::Struct),
+                mk(b_sym, "B", Kind::Trait),
+                mk(impl_sym, "", Kind::Struct),
+            ],
+            ..Default::default()
+        };
+
+        let edges_for = |synthesize_rust_impls: bool| -> i64 {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open_or_init(&dir.path().join("skipper.db")).unwrap();
+            let tx = store.transaction().unwrap();
+            // The indexer name is provenance-only; the flag drives synthesis.
+            ingest_index(&index, &store, "test", synthesize_rust_impls, None, &NoopProgress)
+                .unwrap();
+            tx.commit().unwrap();
+            store.edge_count().unwrap()
+        };
+
+        // Flag on: the synthesis pass fires and resolves impl#[A][B] → A→B.
+        assert_eq!(edges_for(true), 1);
+        // Flag off (non-Rust SCIP): the descriptor-scanning pass is skipped.
+        assert_eq!(edges_for(false), 0);
     }
 }

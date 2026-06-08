@@ -179,6 +179,7 @@ fn ingest_into_store(
         scip_path,
         &store,
         indexer.name(),
+        indexer.emits_rust_impl_descriptors(),
         Some(workspace),
         &skipper_store::NoopProgress,
     )

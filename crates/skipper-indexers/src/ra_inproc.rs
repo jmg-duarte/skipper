@@ -97,6 +97,10 @@ impl Indexer for RustAnalyzerInprocIndexer {
         &["rs"]
     }
 
+    fn emits_rust_impl_descriptors(&self) -> bool {
+        true
+    }
+
     async fn index(&self, workspace: &Path, out_dir: &Path) -> Result<PathBuf> {
         let state = self.state.clone();
         let cold_loads = self.cold_loads.clone();
