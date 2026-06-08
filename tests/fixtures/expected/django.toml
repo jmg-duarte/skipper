@@ -1,0 +1,72 @@
+# Hand-curated assertions for the django fixture (submodule pinned at 4.2.30,
+# the 4.2 LTS line), indexed with scip-python. The large/stress Python fixture:
+# ~150k LOC, ~103k nodes, ~166k edges — exercises the ingest pipeline at scale.
+#
+# Schema: see crates/skipper-scip/tests/common/mod.rs (struct Expected).
+# Symbols use scip-python's scheme: `scip-python python django 0.0.0 …`. The
+# version token is the fixed `--project-version` skipper passes (see
+# ScipPythonIndexer::PROJECT_VERSION).
+#
+# What's reliable here: scip-python statically resolves `class X(Base)`
+# inheritance well (so IMPL-edge impact is strong, even for the ORM's
+# `models.Model`), and name search / node→file mapping are exact. Dynamic ORM
+# *attributes* (model fields injected by metaclasses) are NOT captured — so
+# assertions stay on class identity and inheritance, not field-level edges.
+# Counts have generous headroom below observed values to absorb upstream drift.
+
+# -------- search --------
+
+# BaseCommand has a distinctive name and ranks well; generic names (Model,
+# HttpResponse) get out-ranked by members/locals under FTS, so assert volume
+# for those and lean on the node table for exact symbol→file checks.
+[[search]]
+query = "BaseCommand"
+must_find_symbol_containing = "`django.core.management.base`/BaseCommand#"
+
+[[search]]
+query = "HttpResponse"
+min_results = 5
+
+[[search]]
+query = "Model"
+min_results = 5
+
+# -------- node --------
+
+[[node]]
+symbol = "scip-python python django 0.0.0 `django.db.models.base`/Model#"
+file_contains = "django/db/models/base.py"
+
+[[node]]
+symbol = "scip-python python django 0.0.0 `django.core.management.base`/BaseCommand#"
+file_contains = "django/core/management/base.py"
+
+[[node]]
+symbol = "scip-python python django 0.0.0 `django.http.response`/HttpResponse#"
+file_contains = "django/http/response.py"
+
+# -------- callers (incoming edges) --------
+
+# HttpResponse is constructed/returned all over the framework.
+[[callers]]
+symbol = "scip-python python django 0.0.0 `django.http.response`/HttpResponse#"
+depth = 2
+min_count = 20
+
+# -------- impact (reverse over IMPL edges) --------
+
+# Every Django model is `class X(models.Model)`, so reversing IMPL edges from
+# Model reaches an enormous set (~2100 in this fixture, incl. the test suite).
+# ContentType is a stable built-in implementor we can name.
+[[impact]]
+symbol = "scip-python python django 0.0.0 `django.db.models.base`/Model#"
+depth = 1
+min_count = 200
+must_include_symbol_containing = "contenttypes.models`/ContentType#"
+
+# Every management command is `class Command(BaseCommand)`; `migrate` is one.
+[[impact]]
+symbol = "scip-python python django 0.0.0 `django.core.management.base`/BaseCommand#"
+depth = 1
+min_count = 25
+must_include_symbol_containing = "management.commands.migrate`/Command#"

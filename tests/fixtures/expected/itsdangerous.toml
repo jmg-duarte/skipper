@@ -1,0 +1,77 @@
+# Hand-curated assertions for the itsdangerous fixture (pinned at 2.2.0),
+# indexed with scip-python. This is skipper's first non-Rust fixture, so it
+# doubles as a smoke test that the language-agnostic SCIP ingest path works on
+# scip-python output.
+#
+# Schema: see crates/skipper-scip/tests/common/mod.rs (struct Expected).
+# Symbols use scip-python's scheme: `scip-python python itsdangerous 0.0.0 …`.
+# The version token is the fixed `--project-version` skipper passes (see
+# ScipPythonIndexer::PROJECT_VERSION), not the submodule tag (2.2.0).
+#
+# Note on edges: scip-python attributes reference occurrences to their nearest
+# enclosing *symbol*, which for code in a method body is often a parameter or
+# the module init rather than the method itself. So method-level "callees" are
+# sparse here — the strong, stable signals are name search, node→file mapping,
+# call *callers* of widely-used helpers, and impact over class inheritance
+# (scip-python emits base classes as `is_implementation` relationships, which
+# ingest turns into IMPL edges).
+
+# -------- search --------
+
+[[search]]
+query = "Signer"
+must_find_symbol_containing = "`src.itsdangerous.signer`/Signer#sign()."
+
+[[search]]
+query = "BadSignature"
+must_find_symbol_containing = "`src.itsdangerous.exc`/BadSignature#"
+
+[[search]]
+query = "Serializer"
+min_results = 5
+
+# -------- node --------
+
+[[node]]
+symbol = "scip-python python itsdangerous 0.0.0 `src.itsdangerous.exc`/BadSignature#"
+file_contains = "src/itsdangerous/exc.py"
+
+[[node]]
+symbol = "scip-python python itsdangerous 0.0.0 `src.itsdangerous.timed`/TimestampSigner#"
+file_contains = "src/itsdangerous/timed.py"
+
+[[node]]
+symbol = "scip-python python itsdangerous 0.0.0 `src.itsdangerous.signer`/Signer#"
+file_contains = "src/itsdangerous/signer.py"
+
+# -------- callers (incoming edges) --------
+
+# `want_bytes` is the byte-coercion helper called across the codebase.
+[[callers]]
+symbol = "scip-python python itsdangerous 0.0.0 `src.itsdangerous.encoding`/want_bytes()."
+depth = 2
+min_count = 8
+
+# -------- impact (reverse over IMPL edges) --------
+
+# scip-python emits class inheritance as `is_implementation`. itsdangerous'
+# exception hierarchy hangs off BadData (BadSignature, BadPayload, then
+# BadTimeSignature/BadHeader, then SignatureExpired), so reversing IMPL edges
+# from BadData reaches the whole tree.
+[[impact]]
+symbol = "scip-python python itsdangerous 0.0.0 `src.itsdangerous.exc`/BadData#"
+depth = 3
+min_count = 4
+must_include_symbol_containing = "/BadSignature#"
+
+# Serializer is subclassed by TimedSerializer and the URLSafe* mixins/classes.
+[[impact]]
+symbol = "scip-python python itsdangerous 0.0.0 `src.itsdangerous.serializer`/Serializer#"
+depth = 3
+min_count = 3
+
+# SigningAlgorithm has two concrete algorithms: NoneAlgorithm and HMACAlgorithm.
+[[impact]]
+symbol = "scip-python python itsdangerous 0.0.0 `src.itsdangerous.signer`/SigningAlgorithm#"
+depth = 2
+min_count = 2

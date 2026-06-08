@@ -1,0 +1,78 @@
+# Hand-curated assertions for the requests fixture (submodule pinned at
+# v2.32.5), indexed with scip-python. The medium-sized Python fixture: a real
+# HTTP client library with class hierarchies (adapters, auth, a deep exception
+# tree) that exercise IMPL-edge synthesis at more scale than itsdangerous.
+#
+# Schema: see crates/skipper-scip/tests/common/mod.rs (struct Expected).
+# Symbols use scip-python's scheme: `scip-python python requests 0.0.0 …`.
+# The version token is the fixed `--project-version` skipper passes (see
+# ScipPythonIndexer::PROJECT_VERSION), not the submodule tag — requests uses
+# dynamic versioning, which scip-python would otherwise stamp as a git SHA.
+#
+# As with itsdangerous, the stable signals are name search, node→file mapping,
+# callers of widely-used symbols, and impact over class inheritance (scip-python
+# emits base classes as `is_implementation` relationships → IMPL edges).
+
+# -------- search --------
+
+# HTTPBasicAuth has a distinctive name; generic ones (Session, Request) get
+# out-ranked by local vars / members under FTS, so prefer a distinctive class
+# for the must-find and lean on `min_results` + the node table otherwise.
+[[search]]
+query = "HTTPBasicAuth"
+must_find_symbol_containing = "`src.requests.auth`/HTTPBasicAuth#"
+
+[[search]]
+query = "RequestException"
+must_find_symbol_containing = "`src.requests.exceptions`/RequestException#"
+
+[[search]]
+query = "Response"
+min_results = 5
+
+# -------- node --------
+
+[[node]]
+symbol = "scip-python python requests 0.0.0 `src.requests.sessions`/Session#"
+file_contains = "src/requests/sessions.py"
+
+[[node]]
+symbol = "scip-python python requests 0.0.0 `src.requests.models`/Response#"
+file_contains = "src/requests/models.py"
+
+[[node]]
+symbol = "scip-python python requests 0.0.0 `src.requests.exceptions`/RequestException#"
+file_contains = "src/requests/exceptions.py"
+
+# -------- callers (incoming edges) --------
+
+# RequestException is referenced wherever requests raises or subclasses an error.
+[[callers]]
+symbol = "scip-python python requests 0.0.0 `src.requests.exceptions`/RequestException#"
+depth = 2
+min_count = 8
+
+# -------- impact (reverse over IMPL edges) --------
+
+# requests' exception tree hangs off RequestException (HTTPError, Timeout,
+# the ConnectionError family, the Invalid* family, …) — 14 direct subclasses
+# plus transitive ones. Reversing IMPL edges reaches the whole tree.
+[[impact]]
+symbol = "scip-python python requests 0.0.0 `src.requests.exceptions`/RequestException#"
+depth = 3
+min_count = 12
+must_include_symbol_containing = "/HTTPError#"
+
+# AuthBase → HTTPBasicAuth, HTTPDigestAuth (and HTTPProxyAuth via HTTPBasicAuth).
+[[impact]]
+symbol = "scip-python python requests 0.0.0 `src.requests.auth`/AuthBase#"
+depth = 2
+min_count = 2
+must_include_symbol_containing = "/HTTPBasicAuth#"
+
+# BaseAdapter → HTTPAdapter.
+[[impact]]
+symbol = "scip-python python requests 0.0.0 `src.requests.adapters`/BaseAdapter#"
+depth = 2
+min_count = 1
+must_include_symbol_containing = "/HTTPAdapter#"

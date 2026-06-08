@@ -8,3 +8,12 @@
 [submodule "tests/fixtures/tokio"]
 	path = tests/fixtures/tokio
 	url = https://github.com/tokio-rs/tokio.git
+[submodule "tests/fixtures/itsdangerous"]
+	path = tests/fixtures/itsdangerous
+	url = https://github.com/pallets/itsdangerous.git
+[submodule "tests/fixtures/requests"]
+	path = tests/fixtures/requests
+	url = https://github.com/psf/requests.git
+[submodule "tests/fixtures/django"]
+	path = tests/fixtures/django
+	url = https://github.com/django/django.git
