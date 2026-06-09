@@ -3,10 +3,11 @@
 A backend-agnostic, Rust-first code knowledge graph exposed as a local MCP
 server for Claude Code. SCIP is pronounced "skip"; a skipper navigates.
 
-Backends: **rust-analyzer** (Rust) and **scip-python** (Python), both via
-SCIP and both behind a single `Indexer` trait — more languages slot in the
-same way. Local-only — no network, no auth, no telemetry. The MCP transport
-is stdio and the database is a SQLite file in `.skipper/`.
+Backends: **rust-analyzer** (Rust), **scip-python** (Python), and
+**scip-typescript** (TypeScript/JavaScript), all via SCIP and all behind a
+single `Indexer` trait — more languages slot in the same way. Local-only — no
+network, no auth, no telemetry. The MCP transport is stdio and the database is
+a SQLite file in `.skipper/`.
 
 ---
 
@@ -42,10 +43,17 @@ MCP client can drive it.
   active Python environment, so activate your virtualenv before indexing (it
   also needs a `pip` on `PATH` to enumerate installed packages). Verify:
   `scip-python --version`.
+- **For TypeScript/JavaScript projects** — **scip-typescript** on `PATH`:
+  ```bash
+  npm install -g @sourcegraph/scip-typescript
+  ```
+  Requires Node 16+. Install the project's `node_modules` first for the best
+  cross-package resolution. Verify: `scip-typescript --version`.
 - A project to index. Skipper picks an indexer by what it finds at the
   workspace root: `Cargo.toml` → Rust; `pyproject.toml` / `setup.py` /
-  `setup.cfg` / `requirements.txt` / top-level `.py` files → Python. In a
-  polyglot repo the Rust indexer wins (one indexer per workspace, v1).
+  `setup.cfg` / `requirements.txt` / top-level `.py` files → Python;
+  `tsconfig.json` / `jsconfig.json` / `package.json` → TypeScript/JavaScript.
+  In a polyglot repo the first matching indexer wins (one per workspace, v1).
 
 ---
 
@@ -82,6 +90,7 @@ The indexer implementations ship behind cargo features:
 |-------------|----------------------------------------------------------------------------------|------------------|
 | `ra-binary` (default) | Shells out to `rust-analyzer scip .` on each reindex.               | Most users. Smaller build, simpler. |
 | `scip-python` (default) | Shells out to `scip-python index` for Python workspaces.          | Indexing Python. Thin shell-out, no extra build cost. |
+| `scip-typescript` (default) | Shells out to `scip-typescript index` for TS/JS workspaces.   | Indexing TypeScript/JavaScript. Thin shell-out, no extra build cost. |
 | `ra-inproc` | Runs `ra_ap_*` crates in-process for warm incremental reindex (sub-second after the first cold load). | Heavy editing sessions where reindex latency matters. Bigger build, longer first compile. |
 
 Switch with `--features`:
