@@ -2962,6 +2962,7 @@ dependencies = [
  "ra_ap_vfs",
  "rustc-hash 2.1.2",
  "scip",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",

@@ -10,6 +10,9 @@ pub mod ra_inproc;
 #[cfg(feature = "scip-python")]
 pub mod scip_python;
 
+#[cfg(feature = "scip-typescript")]
+pub mod scip_typescript;
+
 /// Indexers available to the watcher and CLI. Order matters: callers pick
 /// the first to `detect()` the workspace, so `ra-inproc` is listed before
 /// the binary indexer when both are compiled in, and the Rust indexers come
@@ -24,5 +27,7 @@ pub fn registry() -> Vec<Box<dyn Indexer>> {
     out.push(Box::new(ra_binary::RustAnalyzerBinaryIndexer));
     #[cfg(feature = "scip-python")]
     out.push(Box::new(scip_python::ScipPythonIndexer));
+    #[cfg(feature = "scip-typescript")]
+    out.push(Box::new(scip_typescript::ScipTypescriptIndexer));
     out
 }

@@ -6,13 +6,16 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["ra-binary", "scip-python"]
+default = ["ra-binary", "scip-python", "scip-typescript"]
 # Binary `rust-analyzer scip` subprocess indexer. Lightweight to build —
 # just shells out to a `rust-analyzer` binary already on PATH.
 ra-binary = []
 # `scip-python` subprocess indexer. Like ra-binary, a thin shell-out (no extra
 # build-time deps) — it just needs `scip-python` on PATH at index time.
 scip-python = []
+# `scip-typescript` subprocess indexer for TypeScript/JavaScript. Also a thin
+# shell-out — needs `scip-typescript` on PATH at index time.
+scip-typescript = []
 # In-process rust-analyzer via the ra_ap_* library crates. Heavy build-time
 # cost (pulls salsa, chalk, etc.) but enables warm incremental indexing.
 # When both indexers are compiled in, ra-inproc is listed first in
@@ -32,6 +35,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 tracing.workspace = true
 tokio = { workspace = true, features = ["process", "fs"] }
+serde_json.workspace = true
 
 ide = { workspace = true, optional = true }
 ide-db = { workspace = true, optional = true }
