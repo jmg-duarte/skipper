@@ -64,6 +64,9 @@ impl Indexer for ScipTypescriptIndexer {
         // `yarn workspaces info` (or the pnpm equivalent), which errors on a
         // non-workspace repo. pnpm-workspace.yaml is the canonical pnpm marker;
         // for yarn, require both a yarn.lock and an actual `workspaces` field.
+        // npm-7+ workspaces (package-lock.json + a `workspaces` field, no
+        // yarn.lock) are indexed as a single package — scip-typescript has no
+        // --npm-workspaces flag to drive.
         if workspace.join("pnpm-workspace.yaml").is_file() {
             cmd.arg("--pnpm-workspaces");
         } else if workspace.join("yarn.lock").is_file() && declares_workspaces(workspace) {

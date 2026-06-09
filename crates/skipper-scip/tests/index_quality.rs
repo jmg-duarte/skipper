@@ -35,7 +35,7 @@ fn tokio_quality() {
 // @sourcegraph/scip-python` / `@sourcegraph/scip-typescript`); the Python ones
 // also need a Python environment with `pip`. They skip cleanly when the tool is
 // absent so the suite stays green on Rust-only setups. Sizes span tiny
-// (itsdangerous) → mid (requests, zod) → large (django).
+// (itsdangerous) → mid (requests, zod) → large (django, rxjs).
 
 /// True when `tool` can be invoked; otherwise prints why and returns false so
 /// the caller skips.
