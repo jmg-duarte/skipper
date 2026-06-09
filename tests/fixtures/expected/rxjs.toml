@@ -1,0 +1,57 @@
+# Hand-curated assertions for the rxjs fixture (submodule pinned at 7.8.1),
+# indexed with scip-typescript. The large TypeScript fixture (~760 files,
+# ~11.7k nodes, ~23k edges) — the scale rung above zod, exercising ingest on a
+# big single-package TS codebase with a real class hierarchy (Observable,
+# Subject and friends, Subscription).
+#
+# Schema: see crates/skipper-scip/tests/common/mod.rs (struct Expected).
+# Symbols use scip-typescript's scheme: `scip-typescript npm rxjs 7.8.1 …`,
+# with file-based descriptors (e.g. `src/internal/`Observable.ts`/Observable#`).
+# The version comes from package.json, so it tracks the pinned tag.
+
+# -------- search --------
+
+[[search]]
+query = "Observable"
+must_find_symbol_containing = "src/internal/`Observable.ts`/Observable#"
+
+[[search]]
+query = "BehaviorSubject"
+must_find_symbol_containing = "`BehaviorSubject.ts`/BehaviorSubject#"
+
+[[search]]
+query = "Subscription"
+min_results = 5
+
+# -------- node --------
+
+[[node]]
+symbol = "scip-typescript npm rxjs 7.8.1 src/internal/`Observable.ts`/Observable#"
+file_contains = "src/internal/Observable.ts"
+
+[[node]]
+symbol = "scip-typescript npm rxjs 7.8.1 src/internal/`Subject.ts`/Subject#"
+file_contains = "src/internal/Subject.ts"
+
+[[node]]
+symbol = "scip-typescript npm rxjs 7.8.1 src/internal/`Subscription.ts`/Subscription#"
+file_contains = "src/internal/Subscription.ts"
+
+# -------- callers (incoming edges) --------
+
+# Observable is the type the whole library is built around.
+[[callers]]
+symbol = "scip-typescript npm rxjs 7.8.1 src/internal/`Observable.ts`/Observable#"
+depth = 2
+min_count = 50
+
+# -------- impact (reverse over IMPL edges) --------
+
+# Subject extends Observable, and the BehaviorSubject/ReplaySubject/AsyncSubject
+# family extend Subject — so reversing IMPL edges from Observable reaches the
+# Subject tree plus the other direct subclasses.
+[[impact]]
+symbol = "scip-typescript npm rxjs 7.8.1 src/internal/`Observable.ts`/Observable#"
+depth = 2
+min_count = 8
+must_include_symbol_containing = "/Subject#"

@@ -1,0 +1,56 @@
+# Hand-curated assertions for the zod fixture (submodule pinned at v3.23.8),
+# indexed with scip-typescript. skipper's first TypeScript fixture: a zero-dep
+# library with a deep class hierarchy (ZodType and its ~36 subclasses) that
+# exercises IMPL-edge ingest from scip-typescript output.
+#
+# Schema: see crates/skipper-scip/tests/common/mod.rs (struct Expected).
+# Symbols use scip-typescript's scheme: `scip-typescript npm zod 3.23.8 …`,
+# with file-based descriptors like `src/`types.ts`/ZodType#`. The version comes
+# from package.json (npm versions are reliable, unlike scip-python's), so it
+# tracks the pinned tag.
+#
+# As with the Python fixtures, the reliable signals are distinctive-name search,
+# node→file mapping, callers of widely-used symbols, and impact over class
+# inheritance (scip-typescript emits base classes as `is_implementation`).
+
+# -------- search --------
+
+[[search]]
+query = "ZodString"
+must_find_symbol_containing = "src/`types.ts`/ZodString#"
+
+[[search]]
+query = "ZodError"
+must_find_symbol_containing = "src/`ZodError.ts`/ZodError#"
+
+[[search]]
+query = "ZodType"
+min_results = 5
+
+# -------- node --------
+
+[[node]]
+symbol = "scip-typescript npm zod 3.23.8 src/`types.ts`/ZodType#"
+file_contains = "src/types.ts"
+
+[[node]]
+symbol = "scip-typescript npm zod 3.23.8 src/`ZodError.ts`/ZodError#"
+file_contains = "src/ZodError.ts"
+
+# -------- callers (incoming edges) --------
+
+# ZodType is the abstract base referenced throughout the schema machinery.
+[[callers]]
+symbol = "scip-typescript npm zod 3.23.8 src/`types.ts`/ZodType#"
+depth = 2
+min_count = 15
+
+# -------- impact (reverse over IMPL edges) --------
+
+# Every schema type (ZodString, ZodNumber, ZodObject, ZodArray, …) extends
+# ZodType — ~36 subclasses in this fixture. Reversing IMPL edges reaches them.
+[[impact]]
+symbol = "scip-typescript npm zod 3.23.8 src/`types.ts`/ZodType#"
+depth = 1
+min_count = 20
+must_include_symbol_containing = "/ZodString#"

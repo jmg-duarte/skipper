@@ -17,3 +17,9 @@
 [submodule "tests/fixtures/django"]
 	path = tests/fixtures/django
 	url = https://github.com/django/django.git
+[submodule "tests/fixtures/zod"]
+	path = tests/fixtures/zod
+	url = https://github.com/colinhacks/zod.git
+[submodule "tests/fixtures/rxjs"]
+	path = tests/fixtures/rxjs
+	url = https://github.com/ReactiveX/rxjs.git

@@ -29,29 +29,29 @@ fn tokio_quality() {
     run_expected("tokio", &guard, &expected);
 }
 
-// ---- Python fixtures (scip-python) ----
+// ---- Non-Rust fixtures (scip-python / scip-typescript) ----
 //
-// Require `scip-python` on PATH (`npm install -g @sourcegraph/scip-python`)
-// and a Python environment with `pip` (scip-python enumerates installed
-// packages). They skip cleanly when scip-python is absent so the suite stays
-// green on Rust-only setups. The trio spans sizes: itsdangerous is tiny,
-// requests mid-sized, django the large/stress fixture.
+// These require the relevant SCIP indexer on PATH (`npm install -g
+// @sourcegraph/scip-python` / `@sourcegraph/scip-typescript`); the Python ones
+// also need a Python environment with `pip`. They skip cleanly when the tool is
+// absent so the suite stays green on Rust-only setups. Sizes span tiny
+// (itsdangerous) → mid (requests, zod) → large (django).
 
-/// True when scip-python can be invoked; otherwise prints why and returns
-/// false so the caller skips.
-fn scip_python_present(test: &str) -> bool {
-    if std::process::Command::new("scip-python")
+/// True when `tool` can be invoked; otherwise prints why and returns false so
+/// the caller skips.
+fn tool_present(tool: &str, test: &str) -> bool {
+    if std::process::Command::new(tool)
         .arg("--version")
         .output()
         .is_err()
     {
-        eprintln!("skipping {test}: scip-python not on PATH");
+        eprintln!("skipping {test}: {tool} not on PATH");
         return false;
     }
     true
 }
 
-fn python_quality(name: &'static str) {
+fn run_quality(name: &'static str) {
     let store = indexed(name);
     let guard = store.0.lock().unwrap();
     let expected = load_expected(name);
@@ -61,23 +61,39 @@ fn python_quality(name: &'static str) {
 #[test]
 #[ignore = "indexes itsdangerous with scip-python; requires scip-python on PATH"]
 fn itsdangerous_quality() {
-    if scip_python_present("itsdangerous_quality") {
-        python_quality("itsdangerous");
+    if tool_present("scip-python", "itsdangerous_quality") {
+        run_quality("itsdangerous");
     }
 }
 
 #[test]
 #[ignore = "indexes requests with scip-python; requires scip-python on PATH"]
 fn requests_quality() {
-    if scip_python_present("requests_quality") {
-        python_quality("requests");
+    if tool_present("scip-python", "requests_quality") {
+        run_quality("requests");
     }
 }
 
 #[test]
 #[ignore = "indexes django with scip-python; large — ~1 min and ~4 GB RAM on first run"]
 fn django_quality() {
-    if scip_python_present("django_quality") {
-        python_quality("django");
+    if tool_present("scip-python", "django_quality") {
+        run_quality("django");
+    }
+}
+
+#[test]
+#[ignore = "indexes zod with scip-typescript; requires scip-typescript on PATH"]
+fn zod_quality() {
+    if tool_present("scip-typescript", "zod_quality") {
+        run_quality("zod");
+    }
+}
+
+#[test]
+#[ignore = "indexes rxjs with scip-typescript; large — requires scip-typescript on PATH"]
+fn rxjs_quality() {
+    if tool_present("scip-typescript", "rxjs_quality") {
+        run_quality("rxjs");
     }
 }

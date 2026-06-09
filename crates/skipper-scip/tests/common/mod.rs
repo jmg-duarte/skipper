@@ -40,6 +40,8 @@ pub fn indexed(name: &'static str) -> &'static FixtureStore {
     static ITSDANGEROUS: OnceLock<FixtureStore> = OnceLock::new();
     static REQUESTS: OnceLock<FixtureStore> = OnceLock::new();
     static DJANGO: OnceLock<FixtureStore> = OnceLock::new();
+    static ZOD: OnceLock<FixtureStore> = OnceLock::new();
+    static RXJS: OnceLock<FixtureStore> = OnceLock::new();
 
     let cell = match name {
         "serde" => &SERDE,
@@ -48,6 +50,8 @@ pub fn indexed(name: &'static str) -> &'static FixtureStore {
         "itsdangerous" => &ITSDANGEROUS,
         "requests" => &REQUESTS,
         "django" => &DJANGO,
+        "zod" => &ZOD,
+        "rxjs" => &RXJS,
         other => panic!("unknown fixture: {other}"),
     };
     cell.get_or_init(|| match build(name) {
