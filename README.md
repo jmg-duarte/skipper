@@ -3,169 +3,78 @@
 A backend-agnostic, Rust-first code knowledge graph exposed as a local MCP
 server for Claude Code. SCIP is pronounced "skip"; a skipper navigates.
 
-Backends: **rust-analyzer** (Rust), **scip-python** (Python), and
-**scip-typescript** (TypeScript/JavaScript), all via SCIP and all behind a
-single `Indexer` trait — more languages slot in the same way. Local-only — no
-network, no auth, no telemetry. The MCP transport is stdio and the database is
-a SQLite file in `.skipper/`.
-
----
-
-## Why
-
 Grep finds strings. Skipper finds **symbols and edges**: where something is
 defined, who calls it, what it calls, what would break if you changed it.
-The index is built from rust-analyzer's SCIP output, so resolution matches
-what your editor sees — not what regex guesses.
+The graph is built from SCIP, so resolution matches what your editor sees —
+not what regex guesses.
 
-Reads are sub-millisecond. Edits trigger a debounced reindex automatically.
-The server speaks MCP over stdio, so Claude Code, Cursor, and any other
-MCP client can drive it.
+Backends, all behind a single `Indexer` trait, all via SCIP:
+
+| Language | Backend | Detected by |
+|---|---|---|
+| Rust | rust-analyzer | `Cargo.toml` |
+| Python | scip-python | `pyproject.toml` / `setup.py` / `setup.cfg` / `requirements.txt` / top-level `.py` |
+| TypeScript / JavaScript | scip-typescript | `tsconfig.json` / `jsconfig.json` / `package.json` |
+
+The first matching backend wins (one per workspace, v1). Local-only — no
+network, no auth, no telemetry. MCP over stdio; the database is a SQLite file
+in `.skipper/`.
 
 ---
 
 ## Prerequisites
 
-- **Rust toolchain** (`rustup`, edition 2024). Check `rust-toolchain.toml` or
-  the workspace `rust-version` (currently **1.94**).
-- **rust-analyzer** on `PATH`. The default indexer shells out to
-  `rust-analyzer scip .`. Install via rustup:
-  ```bash
-  rustup component add rust-analyzer
-  ```
-  Verify: `rust-analyzer --version`.
-- **For Python projects** — **scip-python** on `PATH` (the Python indexer
-  shells out to it):
-  ```bash
-  npm install -g @sourcegraph/scip-python
-  ```
-  Requires Node 16+. scip-python resolves dependency symbols against the
-  active Python environment, so activate your virtualenv before indexing (it
-  also needs a `pip` on `PATH` to enumerate installed packages). Verify:
-  `scip-python --version`.
-- **For TypeScript/JavaScript projects** — **scip-typescript** on `PATH`:
-  ```bash
-  npm install -g @sourcegraph/scip-typescript
-  ```
-  Requires Node 16+. Install the project's `node_modules` first for the best
-  cross-package resolution. Verify: `scip-typescript --version`.
-- A project to index. Skipper picks an indexer by what it finds at the
-  workspace root: `Cargo.toml` → Rust; `pyproject.toml` / `setup.py` /
-  `setup.cfg` / `requirements.txt` / top-level `.py` files → Python;
-  `tsconfig.json` / `jsconfig.json` / `package.json` → TypeScript/JavaScript.
-  In a polyglot repo the first matching indexer wins (one per workspace, v1).
+- **Rust toolchain** (edition 2024; see `rust-toolchain.toml`) to build skipper.
+- The backend for your language, on `PATH`:
+  - Rust — `rustup component add rust-analyzer`
+  - Python — `npm install -g @sourcegraph/scip-python` (Node 16+; activate your
+    virtualenv first so dependency symbols resolve)
+  - TS/JS — `npm install -g @sourcegraph/scip-typescript` (Node 16+; run
+    `npm install` first for cross-package resolution)
+
+Verify the backend with `<tool> --version`.
 
 ---
 
 ## Install
 
-### Option A — `cargo install` (recommended)
-
-Installs the `skipper` binary into `~/.cargo/bin/` (which should already be
-on your `PATH` if you set up rustup normally):
-
 ```bash
 git clone https://github.com/<you>/skipper.git
 cd skipper
-cargo install --path crates/skipper-cli
+cargo install --path crates/skipper-cli   # → ~/.cargo/bin/skipper
 ```
 
-Verify: `skipper --version`.
+Verify: `skipper --version`. (Or `cargo build --release` for
+`./target/release/skipper` if you're hacking on skipper itself.)
 
-### Option B — local release build
-
-If you'd rather keep the binary in the source tree (e.g. you're hacking on
-skipper itself):
-
-```bash
-cargo build --release
-# binary lives at ./target/release/skipper
-```
-
-### Feature flags
-
-The indexer implementations ship behind cargo features:
-
-| Feature     | What it does                                                                     | When to pick it |
-|-------------|----------------------------------------------------------------------------------|------------------|
-| `ra-binary` (default) | Shells out to `rust-analyzer scip .` on each reindex.               | Most users. Smaller build, simpler. |
-| `scip-python` (default) | Shells out to `scip-python index` for Python workspaces.          | Indexing Python. Thin shell-out, no extra build cost. |
-| `scip-typescript` (default) | Shells out to `scip-typescript index` for TS/JS workspaces.   | Indexing TypeScript/JavaScript. Thin shell-out, no extra build cost. |
-| `ra-inproc` | Runs `ra_ap_*` crates in-process for warm incremental reindex (sub-second after the first cold load). | Heavy editing sessions where reindex latency matters. Bigger build, longer first compile. |
-
-Switch with `--features`:
-
-```bash
-cargo install --path crates/skipper-cli --no-default-features --features ra-inproc
-```
+The three SCIP backends ship as default features (`ra-binary`, `scip-python`,
+`scip-typescript`), each a thin shell-out. The optional `ra-inproc` feature
+runs rust-analyzer in-process for sub-second incremental reindex at the cost of
+a heavier build — opt in with `--no-default-features --features ra-inproc`.
 
 ---
 
-## First-time setup for a project
+## Index a project
 
 From the **workspace root** of the project you want to index:
 
 ```bash
-skipper index .
+skipper index .       # first-time index → <workspace>/.skipper/skipper.db
+skipper reindex .     # re-index + atomic swap; safe while the server is live
 ```
 
-This shells out to `rust-analyzer scip .`, ingests the resulting
-`index.scip`, and writes nodes + edges to `<workspace>/.skipper/skipper.db`.
-
-- **Idempotent.** Re-running just updates the DB.
-- **Large workspaces take a while.** First-time indexing is dominated by
-  rust-analyzer's analysis time, which scales with crate count.
-- **Add `.skipper/` to `.gitignore`** unless you have a reason to share it.
-
-You can also re-run safely while the MCP server is live:
-
-```bash
-skipper reindex .
-```
-
-`reindex` builds into a staging path and atomically swaps the DB into place,
-so existing readers (the MCP server) see a consistent view.
+Indexing shells out to the detected backend, so first-time runs are dominated
+by that tool's analysis time. Add `.skipper/` to `.gitignore` unless you mean
+to share it.
 
 ---
 
 ## Wire it into Claude Code
 
-Skipper speaks MCP over stdio. You can register it **per-project** (visible
-only inside that repo) or **globally** (visible in every project).
+Skipper speaks MCP over stdio. **Absolute paths matter** — Claude Code spawns
+the server from its own directory, not yours.
 
-Either way, **absolute paths matter** — Claude Code spawns the server from
-its own working directory, not yours.
-
-### Per-project — `.mcp.json` at the project root
-
-Create `<project>/.mcp.json`:
-
-```json
-{
-  "mcpServers": {
-    "skipper": {
-      "type": "stdio",
-      "command": "/absolute/path/to/skipper",
-      "args": [
-        "serve",
-        "--db",
-        "/absolute/path/to/project/.skipper/skipper.db"
-      ]
-    }
-  }
-}
-```
-
-Then enable it in `<project>/.claude/settings.local.json`:
-
-```json
-{
-  "enableAllProjectMcpServers": true,
-  "enabledMcpjsonServers": ["skipper"]
-}
-```
-
-### Global — `~/.claude.json`
+Per-project `<project>/.mcp.json`:
 
 ```json
 {
@@ -179,123 +88,63 @@ Then enable it in `<project>/.claude/settings.local.json`:
 }
 ```
 
-You'll need one server entry per indexed project (each pinned to its own
-`.skipper/skipper.db`).
-
-### Pre-approve the tools (avoid permission prompts)
-
-Add the skipper tool names to the `permissions.allow` list in
-`.claude/settings.local.json`:
+Then enable it and pre-approve the tools in
+`<project>/.claude/settings.local.json` (without the allow-list, every query
+prompts and Claude falls back to `grep`):
 
 ```json
 {
-  "permissions": {
-    "allow": [
-      "mcp__skipper__skipper_index_info",
-      "mcp__skipper__skipper_search",
-      "mcp__skipper__skipper_node",
-      "mcp__skipper__skipper_callers",
-      "mcp__skipper__skipper_callees",
-      "mcp__skipper__skipper_impact",
-      "mcp__skipper__skipper_context"
-    ]
-  }
+  "enableAllProjectMcpServers": true,
+  "enabledMcpjsonServers": ["skipper"],
+  "permissions": { "allow": ["mcp__skipper__*"] }
 }
 ```
 
-Without these, every structural query triggers a permission prompt and
-Claude will fall back to `grep`.
+For a global setup, put the same `mcpServers` block in `~/.claude.json` (one
+entry per indexed project, each pinned to its own `.skipper/skipper.db`).
 
-### Verify it's wired up
+Verify inside Claude Code by asking *"Is skipper healthy?"* — that hits
+`skipper_index_info` and should report node/edge counts and the workspace path.
 
-Inside Claude Code, ask: *"Is skipper healthy?"* — that triggers the
-`skipper_index_info` tool. You should see node/edge counts and the indexed
-workspace path.
-
----
-
-## Keeping the index fresh
-
-`skipper serve` runs a debounced file watcher (~500 ms) over the workspace
-derived from `--db` (or pass `--watch <path>` explicitly). Edits trigger an
-automatic reindex, so day-to-day you don't need to do anything.
-
-When to reindex manually:
-
-- After a `git checkout` that touches many files.
-- After pulling a large rebase or merge.
-- If `skipper_index_info` reports stale node counts.
-
-```bash
-skipper reindex .
-```
-
-To disable the watcher entirely (e.g. CI):
-
-```bash
-skipper serve --db .skipper/skipper.db --no-watch
-```
+`skipper serve` runs a ~500 ms debounced file watcher, so edits reindex
+automatically. Reindex manually after a big checkout/rebase, or disable the
+watcher with `--no-watch`.
 
 ---
 
-## CLI quick reference
+## CLI
 
 ```bash
-skipper index [PATH]      # First-time index (default: .)
-skipper reindex [PATH]    # Re-run indexer + atomic swap (safe while serving)
-skipper search <TEXT>     # Symbol search from the terminal (mirrors the MCP tool)
-skipper serve --db <DB>   # Start the MCP server (stdio)
+skipper index [PATH]      # first-time index (default: .)
+skipper reindex [PATH]    # re-index + atomic swap
+skipper search <TEXT>     # symbol search from the terminal
+skipper serve --db <DB>   # start the MCP server (stdio)
 ```
-
-`skipper search` is handy for sanity checks without going through Claude:
-
-```bash
-skipper search Deserialize --limit 10
-```
-
----
 
 ## MCP tools
 
-| Tool                 | What it does                                                              |
-|----------------------|---------------------------------------------------------------------------|
-| `skipper_search`     | Find symbols by name. Returns kind, location, signature.                  |
-| `skipper_node`       | Full detail for one symbol: signature, source, doc.                       |
-| `skipper_callers`    | Who calls this symbol.                                                    |
-| `skipper_callees`    | What this symbol calls.                                                   |
-| `skipper_impact`     | Transitive callers — "what would break if I change this?"                 |
-| `skipper_context`    | Focused context bundle for a task or area (one call).                     |
-| `skipper_index_info` | Index health: node/edge counts, DB path, workspace root, RFC3339 last-indexed timestamp. |
+| Tool | What it does |
+|---|---|
+| `skipper_search` | Find symbols by name → kind, location, signature. |
+| `skipper_node` | Full detail for one symbol: signature, source, doc. |
+| `skipper_callers` | Who calls this symbol. |
+| `skipper_callees` | What this symbol calls. |
+| `skipper_impact` | Transitive callers — "what breaks if I change this?" |
+| `skipper_context` | Focused context bundle for a task or area (one call). |
+| `skipper_index_info` | Index health: counts, DB path, workspace, last-indexed time. |
 
 ---
 
 ## Troubleshooting
 
-**"not initialized" from the MCP server.**
-The `--db` path doesn't exist yet. Run `skipper index .` from the workspace
-root.
-
-**`rust-analyzer: command not found` during indexing.**
-Install it via `rustup component add rust-analyzer`, or point `PATH` at a
-standalone build.
-
-**Claude Code doesn't see the tools.**
-Check `.claude/settings.local.json` has both `enableAllProjectMcpServers:
-true` *and* the server listed under `enabledMcpjsonServers`. Confirm
-absolute paths in `.mcp.json`. Restart the Claude Code session after
-editing MCP config.
-
-**Tools work but Claude keeps using `grep`.**
-Add the `mcp__skipper__*` entries to `permissions.allow` (see above). Without
-them, each tool call prompts for permission and Claude often falls back.
-
-**Stale results after a big edit.**
-The watcher debounces ~500 ms. For larger changes (rebase, checkout), run
-`skipper reindex .` once and re-query.
-
-**Server is slow to start.**
-First serve after install warms SQLite + opens the DB. Subsequent starts are
-fast. If indexing itself is slow, try the `ra-inproc` feature.
+- **"not initialized"** — the `--db` path doesn't exist; run `skipper index .`.
+- **`<backend>: command not found`** — install the backend for your language
+  (see Prerequisites) and confirm it's on `PATH`.
+- **Claude doesn't see the tools** — check both `enableAllProjectMcpServers` and
+  `enabledMcpjsonServers` in `settings.local.json`, confirm absolute paths, then
+  restart the session.
+- **Claude keeps using `grep`** — add `mcp__skipper__*` to `permissions.allow`.
+- **Stale results after a big edit** — run `skipper reindex .` and re-query.
 
 ---
 
@@ -306,15 +155,12 @@ crates/
   skipper-core/      shared types, Indexer trait
   skipper-scip/      SCIP -> Store ingestion
   skipper-store/     SQLite store + queries
-  skipper-indexers/  one module per backend (rust-analyzer first)
+  skipper-indexers/  one module per backend (rust-analyzer, scip-python, scip-typescript)
   skipper-mcp/       rmcp server wiring
   skipper-cli/       clap binary (`skipper`)
-tests/fixtures/      pinned git submodules (serde, ripgrep, tokio)
+tests/fixtures/      real projects pinned as git submodules, per language
 ```
 
----
-
-## Non-goals (v1)
-
-Additional indexers (TypeScript, Python), distribution beyond
-`cargo install`, auth, remote mode, telemetry. See `planning/PLAN.md`.
+Tests pull the fixtures via submodules — clone with `--recurse-submodules`, or
+run `git submodule update --init` after cloning. See `planning/PLAN.md` for the
+roadmap and remaining non-goals (auth, remote mode, telemetry).
