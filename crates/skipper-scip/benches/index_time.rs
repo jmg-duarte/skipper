@@ -3,8 +3,8 @@
 //! This measures only the ingest pipeline (SCIP parse + node/edge writes +
 //! impl-edge synthesis) — the rust-analyzer step is treated as fixed cost
 //! and skipped via the on-disk SCIP cache that `common::indexed` populates.
-//! Full-index (ra + ingest) wall times are captured separately in
-//! `BENCHMARKS.md` since they're too slow for Criterion's repeated-sample model.
+//! Full-index (ra + ingest) wall times are too slow for Criterion's
+//! repeated-sample model, so they're not benched here.
 
 use std::hint::black_box;
 use std::path::PathBuf;
