@@ -148,19 +148,8 @@ skipper serve --db <DB>   # start the MCP server (stdio)
 
 ---
 
-## Layout
+## Running the tests
 
-```
-crates/
-  skipper-core/      shared types, Indexer trait
-  skipper-scip/      SCIP -> Store ingestion
-  skipper-store/     SQLite store + queries
-  skipper-indexers/  one module per backend (rust-analyzer, scip-python, scip-typescript)
-  skipper-mcp/       rmcp server wiring
-  skipper-cli/       clap binary (`skipper`)
-tests/fixtures/      real projects pinned as git submodules, per language
-```
-
-Tests pull the fixtures via submodules — clone with `--recurse-submodules`, or
-run `git submodule update --init` after cloning. See `planning/PLAN.md` for the
-roadmap and remaining non-goals (auth, remote mode, telemetry).
+Fixtures are real projects pinned as git submodules. Clone with
+`--recurse-submodules` (or run `git submodule update --init` afterward), then
+run `cargo test`.
